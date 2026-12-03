@@ -1,16 +1,20 @@
 use std::{
     future::pending,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, Url, header};
+use reqwest::{Client, RequestBuilder, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
     budget::{Budget, TokenProgress, TokenValues},
+    codex,
     config::{Config, ModelSpec, Provider, ProviderApi},
     context::{clip, estimate},
     events::{Generation, Kind, LiveGeneration, Reporter, clean},
@@ -138,6 +142,7 @@ pub enum ApiError {
 pub struct Api {
     client: Client,
     endpoint: Url,
+    codex_auth: Option<codex::Auth>,
     secrets: Vec<String>,
     provider: Provider,
     legacy_max_tokens: bool,
@@ -148,6 +153,19 @@ pub struct Api {
 
 impl Api {
     pub fn new(config: &Config, reporter: Reporter, budget: Budget) -> Result<Self> {
+        let codex_auth = config.provider.kind.is_codex().then(|| {
+            let fetch_catalog = config.provider.daybreak
+                || config
+                    .provider
+                    .requested_service_tier()
+                    .is_some_and(|tier| tier != "flex");
+            codex::Auth::new(fetch_catalog)
+        });
+        ensure!(
+            codex_auth.is_none()
+                || (config.provider.headers.is_empty() && config.api_key.is_none()),
+            "the Codex provider uses the system sign-in and does not accept custom headers"
+        );
         let endpoint = completion_url(&config.endpoint, config.provider.api)?;
         let mut headers = header::HeaderMap::new();
         let mut secrets = Vec::new();
@@ -195,6 +213,7 @@ impl Api {
         Ok(Self {
             client,
             endpoint,
+            codex_auth,
             secrets,
             provider: config.provider.clone(),
             legacy_max_tokens: config.legacy_max_tokens,
@@ -324,6 +343,8 @@ impl Api {
         let mut last_http = None;
         let mut attempt = 0u32;
         let mut control = self.reporter.generation_control();
+        let mut rejected_auth: Option<Arc<codex::Session>> = None;
+        let mut retried_auth = false;
         loop {
             let state = control
                 .as_ref()
@@ -344,8 +365,37 @@ impl Api {
                 }
             };
             tokio::pin!(cancelled);
-            let completion =
-                self.complete_once(model, messages, tools, output_tokens, &tokens, &mut preview);
+            let mut used_auth = None;
+            let completion = async {
+                let request = match &self.codex_auth {
+                    Some(auth) => {
+                        let request = auth
+                            .session(&self.client, rejected_auth.take().as_deref())
+                            .await
+                            .and_then(|session| {
+                                let request = session.request(
+                                    &self.client,
+                                    model.model,
+                                    self.provider.daybreak,
+                                    self.provider.requested_service_tier(),
+                                )?;
+                                used_auth = Some(session);
+                                Ok(request)
+                            });
+                        match request {
+                            Ok(request) => request,
+                            Err(error) => {
+                                tokens.reject()?;
+                                return Err(error.into());
+                            }
+                        }
+                    }
+                    None => self.client.post(self.endpoint.clone()),
+                };
+                let request =
+                    self.completion_request(request, model, messages, tools, output_tokens);
+                self.send_completion(request, &tokens, &mut preview).await
+            };
             let result = tokio::select! {
                 biased;
                 () = &mut cancelled => return Err(ApiError::Cancelled),
@@ -359,6 +409,13 @@ impl Api {
                 Ok(completion) => return Ok(completion),
                 Err(error) => error,
             };
+            if !retried_auth && matches!(error, ApiError::Status { status: 401, .. }) {
+                if let Some(session) = used_auth {
+                    rejected_auth = Some(session);
+                    retried_auth = true;
+                    continue;
+                }
+            }
             let backoff = Duration::from_millis((250u64 << attempt.min(7)).min(30_000));
             let wait = match &error {
                 ApiError::Status {
@@ -372,6 +429,9 @@ impl Api {
                             || error.is_connect()
                             || error.is_body()
                             || error.is_request()
+                            || error.status().is_some_and(|status| {
+                                matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+                            })
                     }) =>
                 {
                     backoff
@@ -405,19 +465,26 @@ impl Api {
         }
     }
 
-    async fn complete_once(
+    fn completion_request(
         &self,
+        request: RequestBuilder,
         spec: ModelSpec<'_>,
         messages: &[&Message],
         tools: &[Value],
         output_tokens: usize,
-        tokens: &TokenProgress<'_>,
-        preview: &mut Preview<'_>,
-    ) -> Result<Completion, ApiError> {
+    ) -> RequestBuilder {
         let model = spec.model;
         let responses = self.provider.api == ProviderApi::Responses;
+        let codex = self.codex_auth.is_some();
         let mut payload = if responses {
-            responses::payload(model, messages, tools, output_tokens, self.provider.stream)
+            responses::payload(
+                model,
+                messages,
+                tools,
+                output_tokens,
+                self.provider.stream,
+                codex,
+            )
         } else {
             let messages = messages
                 .iter()
@@ -444,7 +511,18 @@ impl Api {
                 payload["reasoning_effort"] = serde_json::json!(effort);
             }
         }
-        if !tools.is_empty() {
+        if codex {
+            payload["tool_choice"] = serde_json::json!("auto");
+            payload["parallel_tool_calls"] = serde_json::json!(
+                !tools.is_empty() && self.provider.parallel_tool_calls.unwrap_or(false)
+            );
+            if let Some(tier) = self.provider.requested_service_tier() {
+                payload["service_tier"] = serde_json::json!(tier);
+            }
+            if self.provider.daybreak {
+                payload["access_programs"] = serde_json::json!({"cyber": codex::DAYBREAK_BLUE});
+            }
+        } else if !tools.is_empty() {
             if !responses {
                 payload["tools"] = serde_json::json!(tools);
             }
@@ -472,36 +550,38 @@ impl Api {
             );
         }
 
-        let response = self
-            .client
-            .post(self.endpoint.clone())
+        request
             .header(
                 header::ACCEPT,
-                if self.provider.stream {
+                if codex {
+                    "text/event-stream"
+                } else if self.provider.stream {
                     "text/event-stream, application/json"
                 } else {
                     "application/json"
                 },
             )
             .json(&payload)
-            .send()
-            .await
-            .map_err(|error| {
-                anyhow::Error::new(error.without_url()).context("send model completion")
-            })?;
+    }
+
+    async fn send_completion(
+        &self,
+        request: RequestBuilder,
+        tokens: &TokenProgress<'_>,
+        preview: &mut Preview<'_>,
+    ) -> Result<Completion, ApiError> {
+        let response = request.send().await.map_err(|error| {
+            anyhow::Error::new(error.without_url()).context("send model completion")
+        })?;
         let status = response.status();
-        if status.is_success()
-            && response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_some_and(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value.split(';').next().is_some_and(|mime| {
-                            mime.trim().eq_ignore_ascii_case("text/event-stream")
-                        })
-                    })
-                })
-        {
+        let is_sse = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+        // The Codex backend can omit Content-Type on a successful SSE reply.
+        if status.is_success() && (self.codex_auth.is_some() || is_sse) {
             self.read_stream(response, tokens, preview).await
         } else {
             self.read_json(response, tokens).await
@@ -639,7 +719,10 @@ impl Api {
             let usage = serde_json::from_value::<Usage>(body["usage"].clone()).ok();
             if let Some(usage) = usage.filter(|usage| usage.total().is_some()) {
                 tokens.finish(usage.counts(), usage.total(), 0)?;
-            } else if status == 429 || context_rejection {
+            } else if status == 429
+                || context_rejection
+                || (status == 401 && self.codex_auth.is_some())
+            {
                 // The provider explicitly refused admission. Keep the attempt
                 // charge, but release the token reservation.
                 tokens.reject()?;
@@ -715,9 +798,13 @@ impl Api {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        self.secrets.iter().fold(text.to_owned(), |text, secret| {
+        let text = self.secrets.iter().fold(text.to_owned(), |text, secret| {
             text.replace(secret, "[redacted]")
-        })
+        });
+        match &self.codex_auth {
+            Some(auth) => auth.redact(text),
+            None => text,
+        }
     }
 
     fn safe_error(&self, error: anyhow::Error) -> ApiError {
@@ -978,4 +1065,50 @@ fn completion_url(endpoint: &str, api: ProviderApi) -> Result<Url> {
         url.set_path(&path);
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn codex_request_sends_the_configured_daybreak_and_ultrafast_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("ratio.toml");
+        std::fs::write(
+            &profile,
+            "[provider]\nkind = \"codex\"\ndaybreak = true\nservice_tier = \"ultrafast\"\n",
+        )
+        .unwrap();
+        let cli = Cli::parse_from([
+            "ra",
+            "--config",
+            profile.to_str().unwrap(),
+            "--provider",
+            "codex",
+            "--model",
+            "test-model",
+            "--context-window",
+            "32768",
+        ]);
+        let config = Config::load(cli).unwrap();
+        let api = Api::new(&config, Reporter::Silent, Budget::new(&config)).unwrap();
+        let request = api
+            .completion_request(
+                api.client.post(api.endpoint.clone()),
+                config.worker_spec(),
+                &[],
+                &[],
+                config.output_tokens,
+            )
+            .build()
+            .unwrap();
+        let payload: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(payload["model"], "test-model");
+        assert_eq!(payload["service_tier"], "ultrafast");
+        assert_eq!(payload["access_programs"]["cyber"], "daybreak_blue");
+    }
 }

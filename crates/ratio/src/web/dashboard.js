@@ -677,7 +677,9 @@ function configPanel() {
   ].filter(Boolean);
   return section({ label: "Configuration", meta: config.profile ?? "No profile file" }, facts([
     ["Endpoint", [code(provider.endpoint), " ", tag(provider.api)]],
-    ["Key", provider.key ? "Set" : "Not set"],
+    provider.kind === "codex" ? ["Authentication", "Codex CLI sign-in"] : ["Key", provider.key ? "Set" : "Not set"],
+    ["Service tier", provider.kind === "codex" ? provider.service_tier ?? "Default" : null],
+    ["Daybreak Blue", provider.daybreak ? "Requested" : null],
     ["Models", models.worker === models.reviewer && models.worker_effort === models.reviewer_effort
       ? model(models.worker, models.worker_effort)
       : ["Workers ", model(models.worker, models.worker_effort), ", reviewer ", model(models.reviewer, models.reviewer_effort)]],

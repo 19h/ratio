@@ -9,10 +9,14 @@ pub(super) fn payload(
     tools: &[Value],
     max_output_tokens: usize,
     stream: bool,
+    codex: bool,
 ) -> Value {
     let mut input = Vec::new();
     for &message in messages {
         match message {
+            Message::System { content } if codex => input.push(json!({
+                "type":"message","role":"developer","content":[{"type":"input_text","text":content}]
+            })),
             Message::System { content } => input.push(json!({"role":"system","content":content})),
             Message::User { content } => input.push(json!({"role":"user","content":content})),
             Message::Tool {

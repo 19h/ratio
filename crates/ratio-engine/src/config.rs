@@ -8,6 +8,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::codex;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -78,6 +80,15 @@ pub struct Cli {
     stream: Option<bool>,
     #[arg(long, value_enum)]
     provider_api: Option<ProviderApi>,
+    /// Use the configured API or the system Codex CLI's ChatGPT sign-in.
+    #[arg(long, value_enum, env = "RATIO_PROVIDER")]
+    provider: Option<ProviderKind>,
+    /// Request a Codex service tier, such as default, fast, ultrafast, or flex.
+    #[arg(long, value_name = "TIER")]
+    service_tier: Option<String>,
+    /// Request Daybreak Blue for eligible Codex models.
+    #[arg(long, value_name = "BOOL")]
+    daybreak: Option<bool>,
     #[arg(long)]
     temperature: Option<f64>,
     #[arg(long)]
@@ -326,6 +337,11 @@ fn default_mcp_protocol() -> String {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Provider {
+    #[serde(skip_serializing_if = "ProviderKind::is_openai_compatible")]
+    pub kind: ProviderKind,
+    pub service_tier: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub daybreak: bool,
     pub api: ProviderApi,
     pub stream: bool,
     pub stream_usage: bool,
@@ -369,9 +385,32 @@ pub enum ProviderApi {
     Responses,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    OpenaiCompatible,
+    #[value(alias = "chatgpt")]
+    #[serde(alias = "chatgpt")]
+    Codex,
+}
+
+impl ProviderKind {
+    fn is_openai_compatible(&self) -> bool {
+        *self == Self::OpenaiCompatible
+    }
+
+    pub fn is_codex(self) -> bool {
+        self == Self::Codex
+    }
+}
+
 impl Default for Provider {
     fn default() -> Self {
         Self {
+            kind: ProviderKind::default(),
+            service_tier: None,
+            daybreak: false,
             api: ProviderApi::default(),
             stream: true,
             stream_usage: true,
@@ -382,6 +421,14 @@ impl Default for Provider {
             reasoning_effort: None,
             headers: BTreeMap::new(),
         }
+    }
+}
+
+impl Provider {
+    pub(crate) fn requested_service_tier(&self) -> Option<&str> {
+        self.service_tier
+            .as_deref()
+            .filter(|tier| *tier != "default")
     }
 }
 
@@ -637,12 +684,15 @@ impl Config {
             "workspace": self.cwd,
             "profile": self.profile,
             "provider": {
+                "kind": self.provider.kind,
                 "endpoint": endpoint,
                 "api": match self.provider.api {
                     ProviderApi::ChatCompletions => "chat_completions",
                     ProviderApi::Responses => "responses",
                 },
                 "stream": self.provider.stream,
+                "service_tier": self.provider.service_tier,
+                "daybreak": self.provider.daybreak,
                 "key": self.api_key.is_some(),
                 "headers": self.provider.headers.keys().collect::<Vec<_>>(),
             },
@@ -787,7 +837,7 @@ impl Config {
         let file = FileConfig {
             goal: Some(goal),
             cwd: Some(self.cwd.clone()),
-            endpoint: Some(self.endpoint.clone()),
+            endpoint: (!self.provider.kind.is_codex()).then(|| self.endpoint.clone()),
             api_key: None,
             model: (self.reviewer_model == self.worker_model).then(|| self.worker_model.clone()),
             context_window: Some(self.context_window),
@@ -820,6 +870,7 @@ impl Config {
         // Ignore environment-backed argument overrides while checking the exported profile.
         let cli = Cli::command().try_get_matches_from(["ra"])?;
         let mut cli = Cli::from_arg_matches(&cli)?;
+        cli.provider = None;
         cli.endpoint = None;
         cli.api_key = None;
         cli.model = None;
@@ -857,7 +908,15 @@ impl Config {
                 .validate_policy()
                 .with_context(|| format!("invalid MCP server {name}"))?;
         }
-        let model = cli.model.or(file.model);
+        let mut provider = file.provider;
+        provider.kind = cli.provider.unwrap_or(provider.kind);
+        let codex = provider.kind.is_codex();
+        let catalog = codex.then(codex::Catalog::load);
+        let model = cli.model.or(file.model).or_else(|| {
+            catalog
+                .as_ref()
+                .map(|catalog| catalog.default_model().to_owned())
+        });
         let worker_model = cli.worker_model.or(file.worker.model).or(model.clone());
         let reviewer_model = cli.reviewer_model.or(file.reviewer.model).or(model);
         let worker_model = worker_model
@@ -872,6 +931,25 @@ impl Config {
             .context_window
             .or(file.context_window)
             .or_else(|| cli.check_mcp.as_ref().map(|_| 2))
+            .or_else(|| {
+                let catalog = catalog.as_ref()?;
+                let mut models = [&*worker_model, &*reviewer_model]
+                    .into_iter()
+                    .chain(
+                        file.workers
+                            .iter()
+                            .filter_map(|worker| worker.model.as_deref()),
+                    )
+                    .chain(
+                        file.reviewers
+                            .iter()
+                            .chain(&file.stakeholders)
+                            .filter_map(|agent| agent.agent.model.as_deref()),
+                    );
+                models.try_fold(usize::MAX, |window, model| {
+                    Some(window.min(catalog.context_window(model)?))
+                })
+            })
             .context("set --context-window to the model's token limit")?;
         ensure!(
             context_window >= 2,
@@ -885,11 +963,28 @@ impl Config {
             (1..context_window).contains(&output_tokens),
             "output token budget must be positive and smaller than the context window"
         );
-        let mut provider = file.provider;
         // An agent's own setting wins, then its role, then the shared default.
         let shared_effort = cli.reasoning_effort.or(provider.reasoning_effort.take());
-        let worker_effort = file.worker.reasoning_effort.or(shared_effort.clone());
-        let reviewer_effort = file.reviewer.reasoning_effort.or(shared_effort);
+        let worker_effort = file
+            .worker
+            .reasoning_effort
+            .or(shared_effort.clone())
+            .or_else(|| {
+                catalog
+                    .as_ref()?
+                    .reasoning_effort(&worker_model)
+                    .map(str::to_owned)
+            });
+        let reviewer_effort = file
+            .reviewer
+            .reasoning_effort
+            .or(shared_effort)
+            .or_else(|| {
+                catalog
+                    .as_ref()?
+                    .reasoning_effort(&reviewer_model)
+                    .map(str::to_owned)
+            });
         ensure!(
             worker_effort
                 .iter()
@@ -914,6 +1009,42 @@ impl Config {
         provider.top_p = cli.top_p.or(provider.top_p);
         provider.seed = cli.seed.or(provider.seed);
         provider.parallel_tool_calls = cli.parallel_tool_calls.or(provider.parallel_tool_calls);
+        provider.service_tier =
+            cli.service_tier
+                .or(provider.service_tier)
+                .map(|tier| match tier.as_str() {
+                    "fast" => "priority".to_owned(),
+                    "standard" => "default".to_owned(),
+                    _ => tier,
+                });
+        provider.daybreak = cli.daybreak.unwrap_or(provider.daybreak);
+        ensure!(
+            codex || (!provider.daybreak && provider.service_tier.is_none()),
+            "daybreak and service_tier require the Codex provider"
+        );
+        ensure!(
+            provider.service_tier.as_ref().is_none_or(|tier| {
+                (1..=128).contains(&tier.len())
+                    && tier
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+            }),
+            "service_tier must be 1 to 128 characters of a-z, A-Z, 0-9, _, -, or ."
+        );
+        if codex {
+            ensure!(
+                cli.provider_api != Some(ProviderApi::ChatCompletions) && provider.stream,
+                "the Codex provider requires streaming Responses"
+            );
+            ensure!(
+                provider.temperature.is_none()
+                    && provider.top_p.is_none()
+                    && provider.seed.is_none()
+                    && !(cli.legacy_max_tokens || file.legacy_max_tokens),
+                "temperature, top_p, seed, and legacy_max_tokens are unavailable with the Codex provider"
+            );
+            provider.api = ProviderApi::Responses;
+        }
         ensure!(
             provider.api != ProviderApi::Responses
                 || (provider.seed.is_none() && !(cli.legacy_max_tokens || file.legacy_max_tokens)),
@@ -1024,16 +1155,22 @@ impl Config {
             goal: cli.goal.or(file.goal),
             profile: cli.config,
             cwd,
-            endpoint: cli
-                .endpoint
-                .or(file.endpoint)
-                .or_else(|| env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
-            api_key: cli
-                .api_key
-                .or(file.api_key)
-                .or_else(|| env::var("OPENAI_API_KEY").ok())
-                .filter(|key| !key.is_empty()),
+            endpoint: if codex {
+                codex::BASE_URL.into()
+            } else {
+                cli.endpoint
+                    .or(file.endpoint)
+                    .or_else(|| env::var("OPENAI_BASE_URL").ok())
+                    .unwrap_or_else(|| "https://api.openai.com/v1".into())
+            },
+            api_key: if codex {
+                None
+            } else {
+                cli.api_key
+                    .or(file.api_key)
+                    .or_else(|| env::var("OPENAI_API_KEY").ok())
+                    .filter(|key| !key.is_empty())
+            },
             worker_model,
             reviewer_model,
             worker_effort,

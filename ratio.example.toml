@@ -9,6 +9,9 @@ context_window = 32768
 # legacy_max_tokens = false
 
 # [provider]
+# kind = "codex"  # Use a Codex CLI ChatGPT sign-in. Remove the example endpoint, model, and context_window above to use Codex defaults.
+# service_tier = "ultrafast"  # Requires a model that advertises this tier for your account.
+# daybreak = true  # Select a model that advertises Daybreak Blue for your account.
 # stream = true
 # stream_usage = true
 # temperature = 0.2

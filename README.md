@@ -1,6 +1,6 @@
 # Ratio
 
-Ratio runs a team of coding agents on your repository and keeps a record of everything they do. Point it at an OpenAI-compatible endpoint, open the dashboard in your browser, and describe what you want. A lead reviewer plans the work, workers agree on who writes which files before anything is edited, stakeholders answer questions mid-run, and a typed verdict decides whether the result reaches your worktree. You watch and steer the whole run from the browser.
+Ratio runs a team of coding agents on your repository and keeps a record of everything they do. Use your Codex CLI sign-in or an OpenAI-compatible endpoint, open the dashboard in your browser, and describe what you want. A lead reviewer plans the work, workers agree on who writes which files before anything is edited, stakeholders answer questions mid-run, and a typed verdict decides whether the result reaches your worktree. You watch and steer the whole run from the browser.
 
 ![Run overview in the web dashboard, showing the goal, the phase rail, two agents generating, and token usage](docs/screenshots/overview.png)
 
@@ -17,7 +17,7 @@ Ratio runs a team of coding agents on your repository and keeps a record of ever
 
 ## Quick start
 
-You need Rust 1.85 or later, Git, and an OpenAI-compatible API whose model supports function (tool) calling.
+You need Rust 1.85 or later and Git. For model access, use a ChatGPT sign-in in Codex CLI or an OpenAI-compatible API that supports function calling.
 
 **1. Install.** This puts the `ra` binary in `~/.cargo/bin`.
 
@@ -42,6 +42,8 @@ context_window = 128000                 # the model's context size in tokens
 ```sh
 export RATIO_API_KEY='<provider key>'
 ```
+
+If you use ChatGPT, [select the Codex provider](#chatgpt-sign-in-with-codex) in place of steps 2 and 3.
 
 **4. Open the dashboard.**
 
@@ -79,11 +81,11 @@ A setting can come from four places. The first one that provides a value wins.
 
 Three details save a lot of confusion:
 
-- **`--config` replaces the global profile.** The two files are not merged, so a project profile must repeat the endpoint, model, and context window.
+- **`--config` replaces the global profile.** Include any global settings the project profile needs, including its provider selection.
 - **The profile is strict.** An unknown or misplaced key stops Ratio with `invalid config`, naming the key.
 - **Each run reads the profile when it starts.** Edit the file and click **Start run** again. Restart `ra --web` only to change flags or environment variables, because the dashboard passes its own flags and environment to every run it starts.
 
-### The settings every profile needs
+### OpenAI-compatible profiles
 
 | Setting | What to put there | Default |
 | --- | --- | --- |
@@ -94,6 +96,31 @@ Three details save a lot of confusion:
 | Key | Set `RATIO_API_KEY` in the environment. `api_key = "..."` in the profile also works. Keep that file private. | None. Optional for servers without authentication. |
 
 The default reply cap of 4096 tokens is conservative. If your model supports longer replies, raise `output_tokens`. A reply that reaches the cap is discarded and retried with a request for brevity, which costs time and tokens.
+
+### ChatGPT sign-in with Codex
+
+Install the Codex CLI and run `codex login` with your ChatGPT account. Then test the connection and open Ratio using the same login.
+
+```sh
+ra -C /path/to/project --provider codex --check-provider
+ra -C /path/to/project --provider codex --web
+```
+
+To select it in a profile, set `kind = "codex"` under `[provider]`. You can also set `RATIO_PROVIDER=codex`. Ratio asks Codex to read and refresh the sign-in from its configured credential store. It streams Responses to the account's ChatGPT workspace, using that workspace's routing settings.
+
+Ratio defaults to the first visible model with context metadata in the Codex model cache. When the cache has no such model, Ratio uses `gpt-6.2-sol` with a 500,000-token context window and `low` reasoning effort. Override the model or effort with the usual settings. Ratio uses the smallest available context window among the configured models. Set `context_window` explicitly when Ratio lacks context metadata for a selected model.
+
+The Codex provider uses the ChatGPT backend and the Codex sign-in regardless of API endpoint and key settings. Use a profile without custom HTTP headers or sampling controls for Codex.
+
+Set `service_tier = "ultrafast"` under `[provider]` to request Ultrafast. `fast` is an alias for `priority`, and `standard` is an alias for `default`. An omitted or default tier lets ChatGPT choose standard routing. You can also request `flex` or another tier advertised by the model.
+
+```toml
+[provider]
+kind = "codex"
+service_tier = "ultrafast"
+```
+
+Set `daybreak = true` under `[provider]` and select a model that advertises Daybreak Blue for your signed-in account. Ratio checks the live account catalog for Daybreak Blue and advertised tiers for each requested model. An unavailable program or tier produces an error before generation. Flex is sent directly to ChatGPT for validation.
 
 ### Endpoints for common providers
 
@@ -227,6 +254,9 @@ The start page and the **Start run** dialog report a profile that cannot be load
 
 | Setting | CLI | Environment | TOML |
 | --- | --- | --- | --- |
+| Provider | `--provider openai-compatible\|codex` | `RATIO_PROVIDER` | `[provider].kind` |
+| Codex service tier | `--service-tier TIER` | | `[provider].service_tier` |
+| Daybreak Blue | `--daybreak true\|false` | | `[provider].daybreak` |
 | Endpoint | `--endpoint`, `--base-url` | `RATIO_ENDPOINT`, `OPENAI_BASE_URL` | `endpoint` |
 | Credential | `--api-key` | `RATIO_API_KEY`, `OPENAI_API_KEY` | `api_key` |
 | Default model | `--model` | `RATIO_MODEL` | `model` |
@@ -242,7 +272,7 @@ The start page and the **Start run** dialog report a profile that cannot be load
 
 Role-specific and per-agent model settings can override the shared model. Set the context window to a token budget supported by every model in the run.
 
-`reasoning_effort` is unset by default and nothing is sent. Set it to a level your provider accepts, such as `low`, `medium`, or `high`. Ratio sends it as `reasoning_effort` with Chat Completions and as `reasoning.effort` with Responses. An agent's own setting wins, then its role table, then the flag, then `[provider]`. A common split is a higher level for the reviewer than for the workers.
+`reasoning_effort` defaults to the Codex model's advertised level for the Codex provider. It is unset by default for other providers. Set it to a level your provider accepts, such as `low`, `medium`, or `high`. Ratio sends it as `reasoning_effort` with Chat Completions and as `reasoning.effort` with Responses. An agent's own setting wins, then its role table, then the flag, then `[provider]`. A common split is a higher level for the reviewer than for the workers.
 
 ```toml
 [provider]

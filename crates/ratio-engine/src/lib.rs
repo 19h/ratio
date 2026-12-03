@@ -1,6 +1,7 @@
 pub mod api;
 pub mod audit;
 pub mod budget;
+mod codex;
 pub mod config;
 pub mod context;
 pub mod events;
