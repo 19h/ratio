@@ -663,6 +663,15 @@ impl Drop for Store {
 }
 
 impl Store {
+    pub fn migrate_journal(workspace: &Path) -> Result<()> {
+        let path = workspace.join(".ratio/runs.sqlite3");
+        ensure!(path.is_file(), "no journal at {}", path.display());
+        let store = Self::open(workspace)
+            .context("migration requires an idle workspace with an accessible journal")?;
+        store.journal.borrow_mut().migrate()?;
+        Ok(())
+    }
+
     pub fn has_live_writer(workspace: &Path) -> Result<bool> {
         let lock = OpenOptions::new()
             .read(true)

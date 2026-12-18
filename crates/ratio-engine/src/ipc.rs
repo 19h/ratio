@@ -284,6 +284,37 @@ impl Mailbox {
         }
     }
 
+    /// Called only after all queued messages have been delivered. Prefer the
+    /// sender prescribed by the coordination ring, with one request per turn.
+    pub(crate) fn exchange_repairs(&self, can_call: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+        let state = self.state.borrow();
+        let n = self.worker_count.unwrap_or(self.members.len());
+        let available = |i: usize| !state.closed[i] && state.sent[i] < MAX_SENT && can_call(i);
+        let mut targets = vec![None; n];
+        for (sender, target) in targets.iter_mut().enumerate() {
+            if state.peer_sent[sender] == 0 && available(sender) {
+                *target = Some((sender + 1) % n);
+            }
+        }
+        for recipient in 0..n {
+            if state.peer_received[recipient] != 0 || targets.contains(&Some(recipient)) {
+                continue;
+            }
+            // A predecessor may have spent its send or tool budget on other peers.
+            if let Some(sender) = (1..n)
+                .map(|offset| (recipient + n - offset) % n)
+                .find(|&i| targets[i].is_none() && available(i))
+            {
+                targets[sender] = Some(recipient);
+            }
+        }
+        targets
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, to)| Some((i, to?)))
+            .collect()
+    }
+
     pub fn missing_exchange(&self) -> Vec<&str> {
         let state = self.state.borrow();
         self.members
@@ -706,6 +737,8 @@ mod tests {
             );
         }
         assert_eq!(mailbox.missing_exchange(), ["worker_1", "worker_2"]);
+        assert_eq!(mailbox.exchange_repairs(|_| true), [(0, 1)]);
+        assert!(mailbox.exchange_repairs(|_| false).is_empty());
     }
 
     #[test]

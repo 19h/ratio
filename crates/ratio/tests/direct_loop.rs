@@ -263,7 +263,8 @@ x-api-key = "provider-test"
                         ]}),
                         Some("tool_calls"),
                     ),
-                    json!({"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":20}}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":null}],
+                        "usage":{"prompt_tokens":40,"completion_tokens":20}}),
                 ],
                 true,
                 false,
@@ -1086,6 +1087,106 @@ fn invalid_mixed_verdict_batch_fails_closed_after_bounded_repair() {
             .any(|event| event.kind == "tool" && event.data["tool"] == "read_file")
     );
     server.join().unwrap();
+}
+
+#[test]
+fn streamed_upstream_timeout_retries_without_dispatching_partial_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let (endpoint, server) = mock(|index, request| match index {
+        0 => text("Inspect the fixture."),
+        1 => stream_response(
+            &[
+                stream_event(
+                    json!({"tool_calls":[{"index":0,"id":"discarded","type":"function",
+                    "function":{"name":"create_file","arguments":"{\"path\":\"discarded.txt\",\"content\":\"bad\"}"}}]}),
+                    None,
+                ),
+                json!({"error":{"message":"litellm.APIConnectionError: APIConnectionError: Hosted_vllmException - Timeout on reading data from socket"}}),
+            ],
+            true,
+            false,
+        ),
+        2 => {
+            assert!(!request["messages"].to_string().contains("discarded"));
+            text("Fixture inspected.")
+        }
+        3 => decision("approved", "Verified."),
+        _ => panic!("unexpected request {index}"),
+    });
+    let run = cli(
+        temp.path(),
+        &endpoint,
+        &["--goal", "Inspect fixture", "--max-requests", "4"],
+    );
+    succeeded(&run);
+    assert!(!temp.path().join("discarded.txt").exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn empty_assistant_retries_json_and_stream_without_changing_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut original = None;
+    let (endpoint, server) = mock(move |index, request| {
+        if (1..=4).contains(&index) {
+            assert_eq!(original.get_or_insert_with(|| request.clone()), &request);
+        }
+        match index {
+            0 => text("Inspect the fixture."),
+            1 => text(""),
+            2 => text("  \n\t"),
+            3 => stream_response(
+                &[stream_event(
+                    json!({"role":"assistant","content":null,"reasoning_content":"private"}),
+                    Some("stop"),
+                )],
+                true,
+                false,
+            ),
+            4 => text("Fixture inspected."),
+            5 => decision("approved", "Verified."),
+            _ => panic!("unexpected request {index}"),
+        }
+    });
+    let run = cli(
+        temp.path(),
+        &endpoint,
+        &["--goal", "Inspect fixture", "--max-requests", "6"],
+    );
+    succeeded(&run);
+    server.join().unwrap();
+}
+
+#[test]
+fn empty_assistant_respects_attempt_limit_and_charges_reported_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let (endpoint, server) = mock(|index, _| {
+        assert!(index < 2);
+        (
+            200,
+            json!({
+                "choices":[{"message":{"role":"assistant","content":null},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":12,"completion_tokens":2},
+                "test_terminal":index == 1
+            }),
+        )
+    });
+    let run = cli(
+        temp.path(),
+        &endpoint,
+        &["--goal", "Inspect fixture", "--max-requests", "2"],
+    );
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stdout).contains("provider attempts"));
+    server.join().unwrap();
+    let ledger = std::fs::read_dir(temp.path().join(".ratio"))
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("budget-"))
+        .unwrap();
+    let ledger: Value = serde_json::from_slice(&std::fs::read(ledger.path()).unwrap()).unwrap();
+    assert_eq!(ledger["requests"], 2);
+    assert_eq!(ledger["tokens"], 28);
 }
 
 #[test]
@@ -3058,6 +3159,8 @@ persona = "Own worker_3.txt."
     )
     .unwrap();
     let workspace = temp.path().to_path_buf();
+    let miss_peer = unanimous && !objects && !graph;
+    let mut repaired = false;
     let mut coordinated = [false; 3];
     let mut started = [false; 3];
     let mut finished = [false; 3];
@@ -3101,7 +3204,13 @@ persona = "Own worker_3.txt."
                 assert!(!tools.contains("\"ack_plan\""));
                 if !coordinated[worker - 1] {
                     coordinated[worker - 1] = true;
-                    let next = worker % 3 + 1;
+                    // Everyone sends, but worker 2 receives nothing until the
+                    // coordinator reopens worker 1 after the panel settles.
+                    let next = if miss_peer && worker == 1 {
+                        3
+                    } else {
+                        worker % 3 + 1
+                    };
                     let response = calls(&[tool(
                         "coordinate",
                         "send_message",
@@ -3111,6 +3220,20 @@ persona = "Own worker_3.txt."
                         }),
                     )]);
                     (response, !coordinated.iter().all(|&received| received))
+                } else if !repaired && system.contains("Coordination incomplete.") {
+                    assert!(miss_peer && worker == 1);
+                    assert!(system.contains("Call send_message to worker_2 now"));
+                    repaired = true;
+                    (
+                        calls(&[tool(
+                            "repair",
+                            "send_message",
+                            json!({
+                                "to":"worker_2", "message":"I own worker_1.txt"
+                            }),
+                        )]),
+                        false,
+                    )
                 } else if all_messages.contains("Untrusted peer IPC context") {
                     (text(&format!("Assignment agreed for {own_file}.")), false)
                 } else {
@@ -3264,6 +3387,7 @@ persona = "Own worker_3.txt."
             }
         } else if task.starts_with("Write the final execution plan") {
             freeze_attempts += 1;
+            assert_eq!(repaired, miss_peer);
             assert!(coordinated.iter().all(|&active| active));
             for worker in 1..=3 {
                 assert!(task.contains(&format!("Assignment agreed for worker_{worker}.txt.")));
@@ -3311,6 +3435,13 @@ persona = "Own worker_3.txt."
                             .as_str()
                             .is_some_and(|content| content.contains(&conflicting_path))
                     }));
+                }
+            }
+            // Exercise both overlap rejection and successful freezing through
+            // providers that quote the structured arguments.
+            if graph && !staged {
+                for key in ["ownership", "tasks"] {
+                    submission[key] = Value::String(submission[key].to_string());
                 }
             }
             (calls(&[tool("plan", "submit_plan", submission)]), false)
@@ -5352,6 +5483,57 @@ fn named_ownership_preserves_paths_and_rejects_duplicate_aliases() {
         proposal["campaign"]["ownership"]["worker_1"][0]["path"],
         "src/lib.rs"
     );
+}
+
+#[test]
+fn setup_reports_new_validation_errors_after_two_repairs() {
+    let root = tempfile::tempdir().unwrap();
+    let (endpoint, server) = mock(|index, request| {
+        let reader = json!({"name":"Test Reader","persona":"Review clarity","phases":["review"]});
+        let mut proposal = json!({
+            "goal":"Review a fixture", "message":"Ready",
+            "workers":[{"name":"Inspector","persona":"Inspect the fixture"}],
+            "reviewers":[reader], "stakeholders":[], "acceptance":["Record findings"],
+            "campaign":{"tasks":[{"id":"inspect","worker":"worker_1","description":"Inspect",
+                "depends_on":[],"acceptance":["Record findings"]}],
+                "ownership":{"worker_1":[]},"rationale":"One reader"}
+        });
+        let feedback = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        if matches!(index, 1 | 2) {
+            assert!(feedback.contains("campaign must be a JSON object"));
+        }
+        match index {
+            0 | 1 => proposal["campaign"] = json!(proposal["campaign"].to_string()),
+            2 => {
+                proposal["stakeholders"] = json!([reader]);
+                proposal["stakeholders"][0]["name"] = json!(" test reader ");
+            }
+            3 => {
+                assert!(feedback.contains("Duplicate name \"test reader\""));
+                assert!(feedback.contains("across reviewers and stakeholders"));
+                assert!(feedback.contains("Review clarity"));
+                assert!(!feedback.contains("campaign must be a JSON object"));
+            }
+            _ => panic!("unexpected setup attempt {index}"),
+        }
+        let (status, mut response) = calls(&[tool("team", "submit_team", proposal)]);
+        response["test_terminal"] = json!(index == 3);
+        (status, response)
+    });
+    let output = generated_campaign_command(root.path(), &endpoint)
+        .args([
+            "--goal",
+            "Inspect the fixture",
+            "--plan-only",
+            "--max-requests",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    succeeded(&output);
+    server.join().unwrap();
 }
 
 #[test]

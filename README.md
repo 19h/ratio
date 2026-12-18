@@ -402,6 +402,18 @@ Each run has one active link. The link also shows any follow-up submitted throug
 
 The SQLite WAL journal at `.ratio/runs.sqlite3` stores run state, IPC, tool outcomes, and budgets. An interrupted workspace tool is recorded as having an unknown outcome and requires inspection before relying on its effects. Interrupted IPC, memory, and acknowledgement operations can resume from their checkpoints. Ratio can import legacy format-2 JSON checkpoints and still maintains a format-2 mirror. Keep `.ratio/` private and outside version control because it contains transcripts and workspace data.
 
+New checkpoints share unchanged, Zstandard-compressed chunks. Each event keeps the SHA-256 digest of its complete JSON snapshot. Reading an old journal is supported. The first new checkpoint or explicit migration upgrades the journal to schema 2. Use the updated binary for all runners and dashboards that access it after that point. The JSON mirror stays unchanged.
+
+To reclaim space from historical checkpoints, run this once per **idle workspace** with the updated binary.
+
+```sh
+ra --migrate-journal -C /path/to/workspace
+```
+
+This converts all runs in place. It refuses to run while the session lock is held, including during a pause. It preserves run IDs, event sequences, budgets and historical snapshots. Each batch verifies the decoded bytes against the originals before committing. If interrupted, repeat the command to continue. Already converted checkpoints remain readable alongside legacy ones.
+
+SQLite returns free pages to the filesystem during the final `VACUUM`. Allow temporary space for the compacted database and its write-ahead log. If compaction fails, free space and rerun the same command. Keep a backup of the idle journal if you need to return to the previous binary.
+
 Each resumed model request uses the current native tool schemas and access settings. For example, an updated `allow_inspection_shell` takes effect in inspection. For MCP, Ratio opens fresh connections and uses the current server policy. Resumed agents fetch current schemas with `tool_search` before calling external tools. Service-side handles that lived only in the previous connection may need to be reopened.
 
 ## How a run works
@@ -530,7 +542,7 @@ A stakeholder addresses the reply to the requester. Ratio broadcasts it to all w
 
 ### Shared memory
 
-`remember` stores author-attributed, run-scoped notes. An optional `evidence` list references up to eight tool results from the current context. Ratio checks the references and hashes the results. `recall` searches or pages through the shared notes. The checkpoint preserves up to 128 notes along with queued and delivered IPC.
+`remember` stores author-attributed, run-scoped notes. An optional `evidence` list references up to eight tool results from the current context. Ratio checks the references and hashes the results. `recall` searches or pages through the shared notes. The checkpoint preserves up to 4,096 notes per run, shared across all agents, along with queued and delivered IPC.
 
 ### On-demand work
 
@@ -668,7 +680,7 @@ Each follow-up submitted through **Continue run** gets fresh caps for provider a
 
 After a run stops at its token, provider-attempt, or active-runtime limit, update the cap and use **Resume saved** or `--resume --run-id RUN_ID`. Ratio restores the checkpoint before the stop and keeps the same run ID, history, and accumulated usage.
 
-Runs retry transient provider errors, including HTTP 429, indefinitely by default. Ratio backs off between attempts and honors longer provider `Retry-After` delays. Each retry counts toward the configured provider-attempt limit, and the active-runtime limit includes the wait.
+Runs retry transient provider errors, including HTTP 429, indefinitely by default. Ratio also retries empty or whitespace-only assistant replies with no tool calls, preserving the original request. Truncated and content-filtered replies keep their separate handling. Ratio backs off between attempts and honors longer provider `Retry-After` delays. Each retry counts toward the configured provider-attempt limit, and the active-runtime limit includes the wait.
 
 ### Metrics and evaluation
 

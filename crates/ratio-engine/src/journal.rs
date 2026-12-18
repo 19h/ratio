@@ -7,7 +7,8 @@ use crate::audit::{AuditEvent, AuditFilter, Observation};
 use ratio_protocol::{Effect, IpcEvent, RunEvent, RunSummary, Workflow};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Result, TransactionBehavior, params};
 
-const VERSION: u32 = 1;
+mod chunks;
+const VERSION: u32 = 2;
 const SCHEMA: &str = "
     CREATE TABLE checkpoint_blobs (
         digest TEXT PRIMARY KEY,
@@ -88,7 +89,7 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
 
 fn check_version(connection: &Connection, allow_new: bool) -> Result<u32> {
     let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == VERSION || (allow_new && version == 0) {
+    if version == 1 || version == VERSION || (allow_new && version == 0) {
         return Ok(version);
     }
     Err(rusqlite::Error::InvalidParameterName(format!(
@@ -243,6 +244,7 @@ impl Journal {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if check_version(&transaction, true)? == 0 {
             transaction.execute_batch(SCHEMA)?;
+            chunks::upgrade(&transaction)?;
         }
         transaction.execute_batch("CREATE TABLE IF NOT EXISTS worker_requests (
             id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, request TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0
@@ -316,11 +318,7 @@ impl Journal {
         content: &[u8],
         details: CheckpointDetails,
     ) -> Result<u64> {
-        let digest: String = ring::digest::digest(&ring::digest::SHA256, content)
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = chunks::key(content);
         let transaction = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -342,9 +340,14 @@ impl Journal {
                 return Ok(*sequence);
             }
         }
+        if check_version(&transaction, false)? == 1 {
+            chunks::upgrade(&transaction)?;
+        }
+        let manifest = chunks::encode(&transaction, content)?;
         transaction.execute(
-            "INSERT OR IGNORE INTO checkpoint_blobs(digest, content) VALUES (?1, ?2)",
-            params![digest, content],
+            "INSERT INTO checkpoint_blobs(digest, content, encoding) VALUES (?1, ?2, 1)
+             ON CONFLICT(digest) DO NOTHING",
+            params![digest, manifest],
         )?;
         let mut changes = Vec::new();
         for effect in details.effects {
@@ -459,11 +462,10 @@ impl Journal {
     pub fn checkpoint(&self, run_id: Option<&str>) -> Result<Option<Vec<u8>>> {
         self.0
             .query_row(
-                "SELECT b.content FROM runs r JOIN events e ON e.sequence = r.last_sequence
-             JOIN checkpoint_blobs b ON b.digest = e.checkpoint
+                "SELECT e.checkpoint FROM runs r JOIN events e ON e.sequence = r.last_sequence
              WHERE ?1 IS NULL OR r.run_id = ?1 ORDER BY r.last_sequence DESC LIMIT 1",
                 [run_id],
-                |row| row.get(0),
+                |row| chunks::load(&self.0, &row.get::<_, String>(0)?),
             )
             .optional()
     }
@@ -1059,10 +1061,10 @@ impl RunReader {
     pub fn snapshot(&self, run: &str, sequence: Option<u64>) -> Result<Option<Vec<u8>>> {
         self.0
             .query_row(
-                "SELECT b.content FROM events e JOIN checkpoint_blobs b ON b.digest=e.checkpoint
+                "SELECT e.checkpoint FROM events e
             WHERE e.run_id=?1 AND (?2 IS NULL OR e.sequence=?2) ORDER BY e.sequence DESC LIMIT 1",
                 params![run, sequence],
-                |row| row.get(0),
+                |row| chunks::load(&self.0, &row.get::<_, String>(0)?),
             )
             .optional()
     }
@@ -1072,27 +1074,39 @@ impl RunReader {
         // assessment replaced. Review and plan exhaustion advance the phase machine.
         self.0
             .query_row(
-                "SELECT prior.sequence, prior.phase FROM runs r
+                "SELECT prior.sequence, prior.phase,stop.checkpoint,prior.checkpoint FROM runs r
                  JOIN events stop ON stop.sequence=r.last_sequence
-                 JOIN checkpoint_blobs terminal ON terminal.digest=stop.checkpoint
                  JOIN events prior ON prior.sequence=(
                      SELECT sequence FROM events WHERE run_id=r.run_id AND sequence<stop.sequence
                      AND phase!='Exhausted' ORDER BY sequence DESC LIMIT 1
                  )
-                 JOIN checkpoint_blobs saved ON saved.digest=prior.checkpoint
                  WHERE r.run_id=?1 AND r.phase='Exhausted' AND prior.cycle=stop.cycle
                  AND prior.phase NOT IN ('Approved','Rejected','Publish')
-                 AND json_extract(CAST(terminal.content AS TEXT),'$.assessment') IN (
+                 ",
+                [run],
+                |row| {
+                    let terminal = chunks::load(&self.0, &row.get::<_, String>(2)?)?;
+                    let saved = chunks::load(&self.0, &row.get::<_, String>(3)?)?;
+                    let matches: bool = self.0.query_row(
+                        "SELECT coalesce(json_extract(CAST(?1 AS TEXT),'$.assessment') IN (
                      'Run budget exhausted: active time',
                      'Run budget exhausted: provider attempts',
                      'Run budget exhausted: metered tokens'
                  )
-                 AND json_remove(CAST(terminal.content AS TEXT),'$.phase','$.assessment')
-                   = json_remove(CAST(saved.content AS TEXT),'$.phase','$.assessment')",
-                [run],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                 AND json_remove(CAST(?1 AS TEXT),'$.phase','$.assessment')
+                   = json_remove(CAST(?2 AS TEXT),'$.phase','$.assessment'),0)",
+                        params![terminal, saved],
+                        |r| r.get(0),
+                    )?;
+                    Ok(if matches {
+                        Some((row.get(0)?, row.get(1)?))
+                    } else {
+                        None
+                    })
+                },
             )
             .optional()
+            .map(Option::flatten)
     }
     pub(crate) fn ledger(&self, run_id: &str) -> Result<crate::budget::Ledger> {
         let data: Option<Vec<u8>> = self

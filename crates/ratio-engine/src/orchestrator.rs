@@ -434,7 +434,7 @@ impl<'a> Orchestrator<'a> {
                         system.push_str("\nUse inspection tools to verify the goal. Approve only when the available evidence establishes completion. Submit the final decision using submit_verdict as the sole tool call.");
                     }
                     if phase == Phase::FreezePlan {
-                        system.push_str("\nFreeze via submit_plan alone. Give each worker_N an assignment and exclusive write paths. For a shared file, designate one editor and have peers send their findings or proposed changes to that editor over IPC.");
+                        system.push_str("\nFreeze via submit_plan alone. Send ownership as a JSON object and tasks as an array, never as quoted JSON strings. Give each worker_N an assignment and exclusive write paths. For a shared file, designate one editor and have peers send their findings or proposed changes to that editor over IPC.");
                         if session.require_task_graph {
                             system.push_str("\nInclude one task per worker, explicit predecessor task IDs, and concrete acceptance criteria.");
                         }
@@ -2499,18 +2499,42 @@ impl<'a> Orchestrator<'a> {
                 return Ok(String::new());
             }
         } else {
-            self.drive_panel(&mut panel, &mailbox, options, |panel| {
-                self.checkpoint_panel(session, panel, &mailbox, gate.as_ref())
-            })
-            .await?;
-        }
-        if peer_exchange {
-            let missing = mailbox.missing_exchange();
-            ensure!(
-                missing.is_empty(),
-                "mutation gate closed: missing peer exchange for {}",
-                missing.join(", ")
-            );
+            let mut repair_prompts = Vec::<(usize, usize)>::new();
+            loop {
+                self.drive_panel(&mut panel, &mailbox, options, |panel| {
+                    self.checkpoint_panel(session, panel, &mailbox, gate.as_ref())
+                })
+                .await?;
+                if !peer_exchange || mailbox.missing_exchange().is_empty() {
+                    break;
+                }
+                // A resumed panel can already have every assessment but lack a
+                // delivery. Reopen senders only. Actual IPC reopens recipients.
+                for (sender, len) in repair_prompts.drain(..) {
+                    panel[sender].system.truncate(len);
+                }
+                let limit = self.config.orchestration.max_tool_rounds;
+                let repairs = mailbox
+                    .exchange_repairs(|i| limit == 0 || panel[i].dialogue.tool_rounds < limit);
+                ensure!(
+                    !repairs.is_empty(),
+                    "mutation gate closed: no remaining send or tool capacity for missing peer exchange for {}",
+                    mailbox.missing_exchange().join(", ")
+                );
+                for (sender, recipient) in repairs {
+                    let agent = &mut panel[sender];
+                    agent.reopen(mailbox.inbox_bytes());
+                    let to = mailbox.id(recipient);
+                    let note = format!(
+                        "Coordination incomplete. Call send_message to {to} now with your proposed assignment and exclusive write paths. Once queued, finalize your assessment without repeating the message. Stakeholder messages do not count as peer exchanges."
+                    );
+                    self.reporter
+                        .agent(mailbox.id(sender), Kind::Info, "Peer exchange", &note);
+                    repair_prompts.push((sender, agent.system.len()));
+                    agent.system.push('\n');
+                    agent.system.push_str(&note);
+                }
+            }
         }
         if let Some(gate) = gate {
             let objections = gate.objections();
@@ -3070,7 +3094,11 @@ fn parse_campaign_plan(
         !execution.available_checks.is_empty(),
         "verification check catalog is empty"
     );
-    let ids: Vec<String> = serde_json::from_value(selection)?;
+    let ids: Vec<String> = match selection {
+        Value::String(json) => serde_json::from_str(&json)
+            .context("verification_checks must be a JSON array of catalog IDs")?,
+        value => serde_json::from_value(value)?,
+    };
     let mut checks = execution.additional_checks(&ids)?;
     checks.retain(|check| !execution.verification_commands.contains(&check.command));
     let mut call = call.clone();
@@ -3119,20 +3147,12 @@ fn parse_plan_fields(
     workspace: &Path,
     require_graph: bool,
 ) -> Result<FrozenSubmission> {
-    use serde::Deserialize;
     use std::{collections::BTreeMap, path::Component};
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        plan: String,
-        ownership: BTreeMap<String, Vec<WritePath>>,
-        tasks: Option<TaskGraph>,
-    }
     ensure!(
         call.kind == "function" && call.function.name == "submit_plan" && !call.id.is_empty(),
         "expected submit_plan function call with an ID"
     );
-    let mut input: Input = serde_json::from_str(&call.function.arguments)?;
+    let mut input = contracts::decode_plan(&call.function.arguments)?;
     ensure!(
         !require_graph || input.tasks.is_some(),
         "submit_plan requires a task graph"

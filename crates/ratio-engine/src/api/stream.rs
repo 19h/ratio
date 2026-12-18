@@ -32,6 +32,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_cannot_reopen_a_finished_choice() {
+        for delta in [
+            serde_json::json!({"content":"late"}),
+            serde_json::json!({"reasoning_content":"late"}),
+            serde_json::json!({"refusal":"late"}),
+            serde_json::json!({"tool_calls":[{"index":0}]}),
+        ] {
+            let mut decoder = Decoder::default();
+            decoder
+                .push(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n")
+                .unwrap();
+            let packet = serde_json::json!({
+                "choices":[{"index":0,"delta":delta}],
+                "usage":{"prompt_tokens":7}
+            });
+            assert!(
+                decoder
+                    .push(format!("data: {packet}\n\n").as_bytes())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn decodes_utf8_and_multiline_events_across_every_byte_boundary() {
         let fixture = concat!(
             "\u{feff}: heartbeat\r\n\r\n",
@@ -167,6 +191,7 @@ impl Decoder {
         let packet: Packet =
             serde_json::from_slice(&self.data).context("decode chat completion stream event")?;
         self.data.clear();
+        let has_usage = packet.usage.is_some();
         if let Some(usage) = packet.usage {
             self.record_usage(usage);
         }
@@ -182,6 +207,19 @@ impl Decoder {
         {
             self.choice_seen = true;
             let delta = choice.delta.unwrap_or_default();
+            // Some Chat Completions gateways attach an empty choice to the
+            // final usage event. Preserve the preceding finish reason.
+            if self.finish_reason.is_some()
+                && has_usage
+                && choice.finish_reason.is_none()
+                && delta.role.is_none()
+                && delta.content.is_none()
+                && delta.reasoning_content.is_none()
+                && delta.refusal.is_none()
+                && delta.tool_calls.is_none()
+            {
+                continue;
+            }
             ensure!(
                 delta.role.as_deref().is_none_or(|role| role == "assistant"),
                 "provider streamed a non-assistant message"

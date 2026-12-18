@@ -16,6 +16,9 @@ use crate::codex;
     about = "Plan, implement and review a coding goal with local tools"
 )]
 pub struct Cli {
+    /// Compress and deduplicate all journal checkpoints in an idle workspace, then reclaim space.
+    #[arg(long, conflicts_with_all = ["web", "train_web_dictionaries", "request", "goal", "goal_stdin", "attach", "resume", "fork", "detached", "control", "plan_only", "review_plan", "check_mcp", "check_provider", "list_runs", "events", "metrics", "otlp_trace", "evaluate", "continue_run"])]
+    pub migrate_journal: bool,
     /// Serve the workspace's live and historical runs in a local browser.
     #[arg(long, conflicts_with_all = ["request", "goal", "goal_stdin", "attach", "resume", "fork", "detached", "control", "plan_only", "review_plan", "check_mcp", "check_provider", "list_runs", "events", "metrics", "otlp_trace", "evaluate"])]
     pub web: bool,

@@ -127,6 +127,10 @@ pub enum ApiError {
     Cancelled,
     #[error("run budget exhausted: active time")]
     ActiveTimeBudget,
+    #[error("provider returned empty assistant text")]
+    EmptyAssistant,
+    #[error("provider stream error: {0}")]
+    UpstreamTimeout(String),
     #[error("provider rejected context (HTTP {status}): {detail}")]
     Context { status: u16, detail: String },
     #[error("provider returned HTTP {status}: {detail}")]
@@ -418,6 +422,7 @@ impl Api {
             }
             let backoff = Duration::from_millis((250u64 << attempt.min(7)).min(30_000));
             let wait = match &error {
+                ApiError::UpstreamTimeout(_) | ApiError::EmptyAssistant => backoff,
                 ApiError::Status {
                     status: 408 | 429 | 500 | 502 | 503 | 504,
                     retry_after,
@@ -648,6 +653,13 @@ impl Api {
                 .or_else(|| error.as_str())
                 .unwrap_or("unknown error");
             let context_rejection = is_context_error(code, detail);
+            // LiteLLM can report an upstream socket timeout after opening
+            // an HTTP 200 stream. The local transport completed normally.
+            let upstream_timeout =
+                matches!(code, "timeout" | "request_timeout" | "gateway_timeout")
+                    || detail.starts_with("litellm.Timeout:")
+                    || (detail.starts_with("litellm.APIConnectionError:")
+                        && detail.contains("Timeout on reading data from socket"));
             let detail = clean(clip(&self.redact(detail), 1024));
             if let Some(usage) = usage.filter(|usage| usage.total().is_some()) {
                 tokens.finish(usage.counts(), usage.total(), 0)?;
@@ -656,6 +668,8 @@ impl Api {
             }
             return Err(if context_rejection {
                 ApiError::Context { status, detail }
+            } else if upstream_timeout {
+                ApiError::UpstreamTimeout(detail)
             } else {
                 anyhow::anyhow!("provider stream error: {detail}").into()
             });
@@ -789,6 +803,16 @@ impl Api {
                     choice.finish_reason
                 ),
             );
+        }
+        // A completed request can consume tokens without producing a usable
+        // turn. Retry before any caller records the empty turn in its history.
+        if !matches!(
+            choice.finish_reason.as_deref(),
+            Some("length" | "content_filter")
+        ) && matches!(&choice.message, Message::Assistant { content, tool_calls, .. }
+                if tool_calls.is_empty() && content.as_deref().is_none_or(|text| text.trim().is_empty()))
+        {
+            return Err(ApiError::EmptyAssistant);
         }
         Ok(Completion {
             message: choice.message,

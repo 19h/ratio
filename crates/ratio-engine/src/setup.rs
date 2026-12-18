@@ -143,7 +143,7 @@ pub(crate) async fn refine_audited(
             .into()
     };
     let instructions = Message::system(format!(
-        "{}\nPreserve configured reviewers and stakeholders.\n\
+        "{}\nPreserve configured reviewers and stakeholders. Names must be unique across both lists, ignoring case and surrounding whitespace.\n\
          Include goal, reviewers, stakeholders, and message. goal and message are strings. reviewers and stakeholders are arrays, which may be empty, of objects with name, persona (the participant description), phases (an array of planning and/or review), and optional agent with a model string. Return the full current proposal after each refinement. Put your response or question in message.\n\
          {worker_prompt}\n{}\nWorkspace: {}\nConfigured constraints:\n{}{}",
         campaign::ARCHITECT,
@@ -162,7 +162,6 @@ pub(crate) async fn refine_audited(
     let mut previous = draft.clone();
     let mut length_retries = 0;
     let mut correction = None;
-    let mut repairs = 0;
     let schemas = facts
         .as_ref()
         .map_or_else(Vec::new, |facts| vec![team_schema(&facts.checks)]);
@@ -341,13 +340,36 @@ pub(crate) async fn refine_audited(
                     state: "refused",
                     result: &reason,
                 })?;
-                if repairs == 2 {
-                    return Err(error);
+                // Keep only the latest refusal. Large rejected drafts must not
+                // crowd the original request out of the context window.
+                let feedback = format!(
+                    "Correct the proposal and resubmit the complete {contract} response. Validation error: {}",
+                    crate::context::clip(&reason, 2048)
+                );
+                let mut next = Message::user(feedback.clone());
+                if let Message::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                } = &completion.message
+                {
+                    let rejected = match tool_calls.as_slice() {
+                        [call] => Some(call.function.arguments.as_str()),
+                        [] => content.as_deref(),
+                        _ => None,
+                    };
+                    if let Some(rejected) = rejected {
+                        let with_draft = Message::user(format!(
+                            "{feedback}\nRejected proposal for revision:\n{rejected}"
+                        ));
+                        if estimate(&[&instructions, &prompt, &with_draft], &schemas)
+                            <= config.context_window - config.output_tokens
+                        {
+                            next = with_draft;
+                        }
+                    }
                 }
-                repairs += 1;
-                correction = Some(Message::user(format!(
-                    "Correct the proposal and use the requested response contract. Validation error: {reason}"
-                )));
+                correction = Some(next);
             }
         }
     }
@@ -458,6 +480,10 @@ fn decode(message: &Message, typed: bool) -> Result<Draft> {
         ))
         .context("decode setup proposal JSON")?
     };
+    ensure!(
+        !encoded["campaign"].is_string(),
+        "campaign must be a JSON object. Remove the surrounding quotes and unescape the nested JSON."
+    );
     for field in ["stakeholders", "reviewers"] {
         if let Some(list) = encoded
             .get_mut(field)
@@ -495,7 +521,8 @@ fn decode(message: &Message, typed: bool) -> Result<Draft> {
         );
         ensure!(
             names.insert(stakeholder.name.to_lowercase()),
-            "stakeholder names must be unique"
+            "Duplicate name {:?}. Names must be unique across reviewers and stakeholders, ignoring case and surrounding whitespace. Rename one entry or merge duplicate roles.",
+            stakeholder.name
         );
     }
     Ok(draft)

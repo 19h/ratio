@@ -9,7 +9,7 @@ use crate::{
     context::{Dialogue, clip},
 };
 
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 4096;
 const MAX_TOPIC: usize = 80;
 const MAX_NOTE: usize = 512;
 const PAGE_SIZE: usize = 5;
@@ -231,4 +231,33 @@ pub(crate) fn schemas() -> [Value; 2] {
             "parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":MAX_TOPIC},"before_id":{"type":"integer","minimum":1}},"additionalProperties":false}
         }}),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_memory_accepts_notes_through_4096() {
+        let notes = (1..=128)
+            .map(|id| json!({"author":"worker_1","topic":"fixture","note":id.to_string()}))
+            .collect::<Vec<_>>();
+        let memory: SharedMemory = serde_json::from_value(Value::Array(notes)).unwrap();
+        let dialogue = Dialogue::start(String::new());
+        let save = |id: usize| {
+            let call = serde_json::from_value(json!({
+                "id":"save","type":"function","function":{
+                    "name":"remember",
+                    "arguments":json!({"topic":"fixture","note":id.to_string()}).to_string()
+                }
+            }))
+            .unwrap();
+            memory.execute(&call, "worker_2", None, 1024, &dialogue)
+        };
+        for id in 129..=4096 {
+            assert_eq!(save(id), format!("Saved shared memory {id}."));
+        }
+        assert_eq!(save(4097), "REFUSED: shared memory is full");
+        assert_eq!(save(4096), "Already saved shared memory 4096.");
+    }
 }

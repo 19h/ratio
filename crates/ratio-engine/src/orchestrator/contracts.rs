@@ -10,6 +10,87 @@ struct Assignment {
     paths: Vec<WritePath>,
 }
 
+pub(super) struct PlanInput {
+    pub(super) plan: String,
+    pub(super) ownership: BTreeMap<String, Vec<WritePath>>,
+    pub(super) tasks: Option<TaskGraph>,
+}
+
+// Keep this compatibility layer local to submit_plan. Decode at most one
+// extra JSON layer, and leave the original tool call intact for the audit log.
+pub(super) fn decode_plan(arguments: &str) -> Result<PlanInput> {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WirePlan<'a> {
+        plan: String,
+        #[serde(borrow)]
+        ownership: &'a RawValue,
+        #[serde(borrow)]
+        tasks: Option<&'a RawValue>,
+    }
+
+    fn unpack<'a>(raw: &'a RawValue, prefix: char, hint: &str) -> Result<Cow<'a, str>> {
+        let json = if raw.get().starts_with('"') {
+            Cow::Owned(serde_json::from_str::<String>(raw.get())?)
+        } else {
+            Cow::Borrowed(raw.get())
+        };
+        ensure!(json.trim_start().starts_with(prefix), "{hint}");
+        Ok(json)
+    }
+
+    let wire: WirePlan = serde_json::from_str(arguments)?;
+    let ownership_hint = "ownership must be a JSON object mapping worker IDs to arrays of paths";
+    let ownership = serde_json::from_str(&unpack(wire.ownership, '{', ownership_hint)?)
+        .context(ownership_hint)?;
+    let tasks = wire.tasks.map(|raw| -> Result<_> {
+        let hint = "tasks must be a JSON array of objects with id, worker, description, depends_on and acceptance";
+        let json = unpack(raw, '[', hint)?;
+        match serde_json::from_str(&json) {
+            Ok(tasks) => Ok(tasks),
+            Err(error) => {
+                if let Cow::Owned(text) = json
+                    && let Some(tasks) = recover_description_quote(text, &error)
+                {
+                    return Ok(tasks);
+                }
+                Err(error).context(hint)
+            }
+        }
+    }).transpose()?;
+    Ok(PlanInput {
+        plan: wire.plan,
+        ownership,
+        tasks,
+    })
+}
+
+// Some providers lose one level of escaping inside a stringified task
+// description. Only escape a premature closing quote followed by prose.
+// Never rewrite identifiers, paths, dependencies or structural delimiters.
+fn recover_description_quote(mut text: String, error: &serde_json::Error) -> Option<TaskGraph> {
+    if !error.is_syntax() {
+        return None;
+    }
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(error.line().checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let offset = line_start + error.column().checked_sub(1)?;
+    let (before, after) = text.split_at_checked(offset)?;
+    if !after.starts_with(char::is_alphabetic) || !before.ends_with(' ') {
+        return None;
+    }
+    let prefix = before.trim_end_matches(' ');
+    let (_, value) = prefix.rsplit_once("\"description\"")?;
+    let value = value.trim_start().strip_prefix(':')?.trim_start();
+    serde_json::from_str::<String>(value).ok()?;
+    text.insert(prefix.len().checked_sub(1)?, '\\');
+    serde_json::from_str(&text).ok()
+}
+
 impl Orchestrator<'_> {
     pub(super) async fn recover_plan(
         &self,
@@ -164,5 +245,43 @@ impl Orchestrator<'_> {
         call.function.arguments =
             json!({"plan":text,"ownership":ownership,"tasks":assignments}).to_string();
         parse_plan(&call, workers, workspace, true).context("validate assembled recovery plan")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stringified_tasks_recover_one_lost_escape_in_description() {
+        let tasks = r#"[
+            {"id":"draft","worker":"worker_1","description":"Résumé: retain 'in general" hedging","acceptance":["reviewed"],"depends_on":[]}
+        ]"#;
+        let arguments =
+            json!({"plan":"Review draft","tasks":tasks,"ownership":{"worker_1":[]}}).to_string();
+        let input = decode_plan(&arguments).unwrap();
+        let graph = input.tasks.unwrap();
+        assert_eq!(
+            graph.0[0].description,
+            r#"Résumé: retain 'in general" hedging"#
+        );
+        assert!(graph.dependencies(1).is_ok());
+    }
+
+    #[test]
+    fn plan_decoding_leaves_malformed_structure_for_model_repair() {
+        let mut arguments = json!({"plan":"Review draft","ownership":{"worker_1":[]}});
+        for invalid in [
+            r#"[{"id":"draft","worker":"worker_1","acceptance":["reviewed"],"depends_on":[]}]"#,
+            r#"[{"id":"draft","worker":"worker_1","description":"draft","acceptance":["bad" quote"],"depends_on":[]}]"#,
+            r#"[{"description":"first","description":"second","id":"draft","worker":"worker_1","acceptance":["reviewed"],"depends_on":[]}]"#,
+            r#""[]""#,
+        ] {
+            arguments["tasks"] = json!(invalid);
+            let error = decode_plan(&arguments.to_string()).err().unwrap();
+            assert!(error.to_string().contains("tasks must be a JSON array"));
+        }
+        let invalid = json!({"plan":"Review draft","ownership":r#"{"worker_1":[{"path":"bad" path","directory":false}]}"#});
+        assert!(decode_plan(&invalid.to_string()).is_err());
     }
 }
