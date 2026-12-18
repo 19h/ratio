@@ -745,9 +745,19 @@ fn select(reader: &RunReader, run: &str, view: &str, query: &Query) -> Result<Va
             )?;
             Ok(json!({"rows":rows}))
         }
-        "checkpoints" => Ok(
-            json!({"rows":reader.events(run,param("after").and_then(|value| value.parse().ok()).unwrap_or(0), 80)?}),
-        ),
+        "checkpoints" => {
+            // Explicit after cursors retain the forward event feed for older clients.
+            let rows = if let Some(after) = param("after").and_then(|value| value.parse().ok()) {
+                reader.events(run, after, 80)?
+            } else {
+                reader.events_before(
+                    run,
+                    param("before").and_then(|value| value.parse().ok()),
+                    80,
+                )?
+            };
+            Ok(json!({"rows":rows}))
+        }
         "inbox" => Ok(
             json!({"rows":reader.inbox(run,param("before").and_then(|value| value.parse().ok()))?}),
         ),

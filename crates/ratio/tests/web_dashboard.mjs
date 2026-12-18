@@ -273,6 +273,14 @@ tools = ["inspect"]
       await page.locator("#navigation").getByRole("link", { name, exact: true }).click();
       await page.getByRole("heading", { name: name === "Overview" ? "Run overview" : name, exact: true }).waitFor();
     }
+    await page.locator("#navigation").getByRole("link", { name: "Timeline" }).click();
+    await page.getByRole("link", { name: "Checkpoint archive" }).click();
+    await page.getByRole("heading", { name: "Checkpoint archive" }).waitFor();
+    const checkpointIds = (await page.locator("tbody a[href*='/archive?sequence=']").allTextContents()).map(Number);
+    assert.ok(checkpointIds.length > 1);
+    assert.ok(checkpointIds.slice(1).every((id, i) => checkpointIds[i] > id));
+    await page.locator("#navigation").getByRole("link", { name: "Overview" }).click();
+    await page.getByRole("heading", { name: "Run overview" }).waitFor();
     assert.equal(streamTraffic.filter(type => type === "query").length, queryCount, "warm navigation uses cached datasets");
     const asset = await fetch(address.origin + "/dashboard.js", { headers: { "Accept-Encoding": "gzip" } });
     assert.equal(asset.headers.get("content-encoding"), "gzip");

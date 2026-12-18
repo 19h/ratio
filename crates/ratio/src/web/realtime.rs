@@ -446,7 +446,7 @@ impl Projection {
             } else if needed || !self.data.contains_key(&key) {
                 let value = if view == "checkpoints" {
                     reader
-                        .dashboard_checkpoints(run, 0)
+                        .dashboard_checkpoints(run, None)
                         .map(|rows| json!({"rows":rows}))
                         .map_err(Into::into)
                 } else {
@@ -1133,12 +1133,11 @@ fn query(
         }
     }
     if view == "checkpoints" {
-        let after = query
-            .get("after")
+        let before = query
+            .get("before")
             .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v <= i64::MAX as u64)
-            .unwrap_or(0);
-        return Ok(json!({"rows":reader.dashboard_checkpoints(run,after)?}));
+            .filter(|v| *v <= i64::MAX as u64);
+        return Ok(json!({"rows":reader.dashboard_checkpoints(run,before)?}));
     }
     ensure!(
         view != "overview",

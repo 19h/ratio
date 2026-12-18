@@ -1043,13 +1043,17 @@ impl RunReader {
             .optional()
     }
 
-    pub fn dashboard_checkpoints(&self, run: &str, after: u64) -> Result<Vec<serde_json::Value>> {
+    pub fn dashboard_checkpoints(
+        &self,
+        run: &str,
+        before: Option<u64>,
+    ) -> Result<Vec<serde_json::Value>> {
         let mut statement = self.0.prepare_cached(
             "SELECT sequence,phase,cycle,timestamp_ms FROM events
-             WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT 80",
+             WHERE run_id=?1 AND sequence<?2 ORDER BY sequence DESC LIMIT 80",
         )?;
         statement
-            .query_map(params![run, after], |row| {
+            .query_map(params![run, before.unwrap_or(i64::MAX as u64)], |row| {
                 Ok(serde_json::json!({
                     "sequence":row.get::<_,u64>(0)?, "phase":row.get::<_,String>(1)?,
                     "cycle":row.get::<_,u64>(2)?, "timestamp_ms":row.get::<_,u64>(3)?
@@ -1265,6 +1269,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preview[0].data["state"], "completed");
+    }
+
+    #[test]
+    fn archive_pages_newest_first_remain_stable_as_checkpoints_arrive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runs.sqlite3");
+        let mut writer = Journal::open(&path).unwrap();
+        let reader = RunReader::open(&path).unwrap();
+        let mut sequences = Vec::new();
+        for n in 0..83u32 {
+            if n == 2 {
+                writer.commit("other", "Plan", 1, b"other").unwrap();
+            }
+            sequences.push(writer.commit("run", "Work", 1, &n.to_le_bytes()).unwrap());
+        }
+        sequences.reverse();
+        let page = |before| {
+            reader
+                .dashboard_checkpoints("run", before)
+                .unwrap()
+                .iter()
+                .map(|row| row["sequence"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let first = page(None);
+        assert_eq!(first, sequences[..80]);
+        let newest = writer.commit("run", "Review", 1, b"review").unwrap();
+        assert_eq!(page(None)[0], newest);
+        assert_eq!(page(first.last().copied()), sequences[80..]);
     }
 
     #[test]

@@ -102,7 +102,7 @@ function runUrl(page = "overview", query = {}, id = state.route.run) {
 const queryKeys = {
   history: ["actor", "after", "before", "collapse_tools", "cycle", "from", "kind", "legacy", "path", "phase", "q", "to", "worker_request"],
   routes: ["actor", "cycle", "from", "phase", "q", "to", "worker_request"],
-  inbox: ["before"], checkpoints: ["after"], checkpoint: ["sequence"],
+  inbox: ["before"], checkpoints: ["before"], checkpoint: ["sequence"],
 };
 function apiRun(view, query = {}, run = state.route.run) {
   const params = new URLSearchParams();
@@ -1288,13 +1288,13 @@ async function historyView(route) {
 }
 
 async function archive(route) {
-  const rows = (await api(apiRun("checkpoints", { after: route.query.after }))).rows;
+  const rows = (await api(apiRun("checkpoints", { before: route.query.before }))).rows;
   const snapshot = route.query.sequence ? await api(apiRun("checkpoint", { sequence: route.query.sequence })) : null;
   return view(heading("Checkpoint archive", null, go("Timeline", runUrl("history"))), [
     muted("Snapshots hold the conversation still retained at each checkpoint. Older runs may have gaps."),
     node("div", { class: "columns" },
       section({ label: "Checkpoints", flush: true }, table(["Sequence", "Phase", "Cycle", "Time"], rows.map(entry => {
-        const cells = [link(entry.sequence, runUrl("archive", { after: route.query.after, sequence: entry.sequence })), title(entry.phase), entry.cycle, time(entry.timestamp_ms)];
+        const cells = [link(entry.sequence, runUrl("archive", { before: route.query.before, sequence: entry.sequence })), title(entry.phase), entry.cycle, time(entry.timestamp_ms)];
         cells.selected = String(entry.sequence) === route.query.sequence;
         return cells;
       }))),
@@ -1302,7 +1302,10 @@ async function archive(route) {
         node("details", {}, node("summary", {}, actorName(dialog.actor)), dialog.task ? pre(dialog.task) : null,
           dialog.assessment ? pre(dialog.assessment) : null, pre(JSON.stringify(dialog.groups ?? [], null, 2)))))
         : section("Retained conversations", muted("Choose a checkpoint to read what it retained."))),
-    rows.length === 80 ? pagination("Checkpoint pagination", link("More checkpoints", runUrl("archive", { after: rows.at(-1).sequence }))) : null,
+    pagination("Checkpoint pagination",
+      route.query.before ? link("Latest", runUrl("archive")) : null,
+      rows.length === 80 && rows.at(-1).sequence !== state.summary?.run?.first_sequence
+        ? link("Older checkpoints", runUrl("archive", { before: rows.at(-1).sequence })) : null),
   ]);
 }
 
