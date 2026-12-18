@@ -385,9 +385,9 @@ impl Decoder {
 
     pub(super) fn finish(self) -> Result<Response> {
         if self.api == ProviderApi::Responses {
-            let value = self
-                .terminal
-                .context("Responses stream ended without a terminal response")?;
+            let value = self.terminal.ok_or(super::ApiError::Incomplete(
+                "Responses stream ended without a terminal response",
+            ))?;
             let mut response = responses::decode(value)?;
             response.usage = self.usage.or(response.usage);
             return Ok(response);
@@ -397,7 +397,7 @@ impl Decoder {
                 && self.data.is_empty()
                 && self.choice_seen
                 && (self.done || self.finish_reason.is_some()),
-            "provider stream ended before completing its response"
+            super::ApiError::Incomplete("provider stream ended before completing its response")
         );
         if !matches!(
             self.finish_reason.as_deref(),

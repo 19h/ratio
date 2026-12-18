@@ -129,8 +129,16 @@ pub enum ApiError {
     ActiveTimeBudget,
     #[error("provider returned empty assistant text")]
     EmptyAssistant,
+    #[error("{0}")]
+    Incomplete(&'static str),
+    // reqwest reports interrupted HTTP body frames as decode errors.
+    // Keep these distinct from errors parsing a fully received payload.
+    #[error("interrupted model response: {0}")]
+    InterruptedBody(#[source] reqwest::Error),
     #[error("provider stream error: {0}")]
     UpstreamTimeout(String),
+    #[error("provider stream error ({code}): {detail}")]
+    TransientStream { code: String, detail: String },
     #[error("provider rejected context (HTTP {status}): {detail}")]
     Context { status: u16, detail: String },
     #[error("provider returned HTTP {status}: {detail}")]
@@ -420,9 +428,13 @@ impl Api {
                     continue;
                 }
             }
-            let backoff = Duration::from_millis((250u64 << attempt.min(7)).min(30_000));
+            let backoff = Self::retry_backoff(attempt);
             let wait = match &error {
-                ApiError::UpstreamTimeout(_) | ApiError::EmptyAssistant => backoff,
+                ApiError::UpstreamTimeout(_)
+                | ApiError::TransientStream { .. }
+                | ApiError::Incomplete(_)
+                | ApiError::EmptyAssistant
+                | ApiError::InterruptedBody(_) => backoff,
                 ApiError::Status {
                     status: 408 | 429 | 500 | 502 | 503 | 504,
                     retry_after,
@@ -468,6 +480,32 @@ impl Api {
             }
             attempt = attempt.saturating_add(1);
         }
+    }
+
+    fn retry_backoff(attempt: u32) -> Duration {
+        Duration::from_millis((250u64 << attempt.min(7)).min(30_000))
+    }
+
+    pub(crate) async fn wait_for_assignment_retry(&self, id: &str, attempt: u32) -> Result<()> {
+        self.budget.ensure_available(0)?;
+        let wait = Self::retry_backoff(attempt);
+        self.reporter.emit(
+            Kind::Info,
+            "Assignment retry",
+            format!("Waiting {} ms to correct {id}", wait.as_millis()),
+        );
+        let mut control = self.reporter.generation_control();
+        tokio::select! {
+            () = self.budget.until_exhausted() => return Err(ApiError::ActiveTimeBudget.into()),
+            () = tokio::time::sleep(wait) => {},
+            () = async {
+                match &mut control {
+                    Some(rx) => { let _ = rx.changed().await; }
+                    None => pending::<()>().await,
+                }
+            } => {}
+        }
+        Ok(())
     }
 
     fn completion_request(
@@ -623,9 +661,7 @@ impl Api {
                 }
                 result = response.chunk() => result,
             }
-            .map_err(|error| {
-                anyhow::Error::new(error.without_url()).context("read model completion stream")
-            })?;
+            .map_err(|error| ApiError::InterruptedBody(error.without_url()))?;
             let Some(chunk) = chunk else { break };
             received = received.saturating_add(chunk.len());
             ensure_response_size(received)?;
@@ -640,12 +676,13 @@ impl Api {
         }
         decoder
             .finish_input()
-            .map_err(|error| self.safe_error(error))?;
+            .map_err(|error| self.final_decode_error(error))?;
         tokens.observe(decoder.token_values(), decoder.output_tokens());
         if let Some((error, usage, choice_seen)) = decoder.take_error() {
             let code = error
                 .get("code")
                 .and_then(Value::as_str)
+                .or_else(|| error.get("type").and_then(Value::as_str))
                 .unwrap_or_default();
             let detail = error
                 .get("message")
@@ -670,11 +707,21 @@ impl Api {
                 ApiError::Context { status, detail }
             } else if upstream_timeout {
                 ApiError::UpstreamTimeout(detail)
+            } else if matches!(
+                code,
+                "server_error" | "rate_limit_exceeded" | "overloaded_error" | "service_unavailable"
+            ) {
+                ApiError::TransientStream {
+                    code: code.into(),
+                    detail,
+                }
             } else {
                 anyhow::anyhow!("provider stream error: {detail}").into()
             });
         }
-        let response = decoder.finish().map_err(|error| self.safe_error(error))?;
+        let response = decoder
+            .finish()
+            .map_err(|error| self.final_decode_error(error))?;
         self.finish(response, tokens)
     }
 
@@ -694,9 +741,20 @@ impl Api {
             32 * 1024
         };
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            anyhow::Error::new(error.without_url()).context("read model completion")
-        })? {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) if status.is_success() => {
+                    return Err(ApiError::InterruptedBody(error.without_url()));
+                }
+                Err(_) => {
+                    // Ignore the partial error body. Classify by status and
+                    // Retry-After below, including admission and budget rules.
+                    bytes.clear();
+                    break;
+                }
+            };
             let remaining = limit_bytes - bytes.len();
             if chunk.len() > remaining {
                 if status.is_success() {
@@ -760,7 +818,7 @@ impl Api {
                 .context("decode Responses reply")
                 .and_then(responses::decode),
         }
-        .map_err(|error| self.safe_error(error))?;
+        .map_err(|error| self.final_decode_error(error))?;
         self.finish(response, tokens)
     }
 
@@ -769,11 +827,6 @@ impl Api {
         response: Response,
         tokens: &TokenProgress<'_>,
     ) -> Result<Completion, ApiError> {
-        let choice = response
-            .choices
-            .into_iter()
-            .next()
-            .context("provider returned no choices")?;
         let prompt_tokens = response
             .usage
             .as_ref()
@@ -783,6 +836,10 @@ impl Api {
             .as_ref()
             .map(Usage::counts)
             .unwrap_or_default();
+        let Some(choice) = response.choices.into_iter().next() else {
+            tokens.finish(counts, response.usage.as_ref().and_then(Usage::total), 0)?;
+            return Err(ApiError::Incomplete("provider returned no choices"));
+        };
         let output_estimate = if counts.output.is_none() {
             estimate_output(&choice.message)
         } else {
@@ -829,6 +886,19 @@ impl Api {
             Some(auth) => auth.redact(text),
             None => text,
         }
+    }
+
+    fn final_decode_error(&self, error: anyhow::Error) -> ApiError {
+        if let Some(ApiError::Incomplete(reason)) = error.downcast_ref::<ApiError>() {
+            return ApiError::Incomplete(reason);
+        }
+        if error
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(serde_json::Error::is_eof)
+        {
+            return ApiError::Incomplete("provider response ended inside JSON");
+        }
+        self.safe_error(error)
     }
 
     fn safe_error(&self, error: anyhow::Error) -> ApiError {

@@ -100,7 +100,7 @@ function runUrl(page = "overview", query = {}, id = state.route.run) {
   return id ? `/run/${encodeURIComponent(id)}/${page}${params.size ? "?" + params : ""}` : "/";
 }
 const queryKeys = {
-  history: ["actor", "after", "before", "collapse_tools", "cycle", "from", "kind", "legacy", "path", "phase", "q", "to", "worker_request"],
+  history: ["actor", "after", "before", "collapse_ipc", "collapse_tools", "cycle", "from", "kind", "legacy", "path", "phase", "q", "to", "worker_request"],
   routes: ["actor", "cycle", "from", "phase", "q", "to", "worker_request"],
   inbox: ["before"], checkpoints: ["before"], checkpoint: ["sequence"],
 };
@@ -133,7 +133,7 @@ function notify(text, tone = "receipt") {
 function captureError(error) { notify(error.message, "error"); }
 
 const warmViews = new Set([
-  "overview", "live", "metrics", "history?collapse_tools=1", "history?kind=ipc", "history?kind=tool",
+  "overview", "live", "metrics", "history?collapse_tools=1", "history?collapse_ipc=1&kind=ipc", "history?kind=tool",
   "history?kind=mcp", "history?kind=job", "history?kind=tool&path=*", "routes", "inbox", "admissions",
   "checkpoints", "share",
 ]);
@@ -1019,6 +1019,10 @@ function exchanges(rows) {
     for (const recipient of data.to ?? []) {
       if (data.delivery !== "queued" || !item.to.has(recipient)) item.to.set(recipient, data.delivery);
     }
+    for (const delivery of data.deliveries ?? []) {
+      item.keys.push(delivery.key);
+      item.to.set(delivery.recipient, delivery.state);
+    }
   }
   return [...found.values()].reverse();
 }
@@ -1203,6 +1207,7 @@ async function historyView(route) {
       page === "agent" && tab === "tools" ? "tool" : query.kind;
   const [historyData, chosen, specialistEntry] = await Promise.all([
     matrix ? api(apiRun("routes", query)) : api(apiRun("history", { ...query, actor: actor ?? query.actor, kind,
+      collapse_ipc: page === "ipc" ? 1 : undefined,
       collapse_tools: page === "history" && !kind ? 1 : undefined,
       from: actor && tab === "ipc" && query.direction === "outgoing" ? actor : query.from,
       to: actor && tab === "ipc" && query.direction === "incoming" ? actor : query.to,
@@ -1217,8 +1222,8 @@ async function historyView(route) {
   const diagram = page === "ipc" && tab === "all";
   const focus = query.entry ?? (diagram ? messages[0]?.event.key : undefined);
   const firstMessage = diagram && !query.entry ? messages[0] : null;
-  const detail = chosen ?? (firstMessage ? { event: firstMessage.event, deliveries: [...firstMessage.to].map(([to, state]) => ({
-    to, state, key: firstMessage.event.key, timestamp_ms: firstMessage.event.timestamp_ms,
+  const detail = chosen ?? (firstMessage ? { event: firstMessage.event, deliveries: firstMessage.event.data.deliveries ?? [...firstMessage.to].map(([recipient, state]) => ({
+    recipient, state, key: firstMessage.event.key, timestamp_ms: firstMessage.event.timestamp_ms,
   })) } : null);
   const head = [];
   if (page === "agent") {
@@ -1274,14 +1279,15 @@ async function historyView(route) {
   else content = node("section", { class: "timeline", "aria-label": "Recorded timeline" }, rows.length
     ? rows.map(event => historyCard(event, query.entry, query.call))
     : empty("No matching entries."));
-  const oldest = historyData.rows.at(-1)?.sequence;
+  const oldest = page === "ipc" ? historyData.next_before :
+    historyData.rows.length >= 60 ? historyData.rows.at(-1).sequence : null;
   const pages = historyData.legacy
     ? pagination("Checkpoint history pagination",
       query.before ? link("Latest", runUrl(local, { ...query, before: undefined, entry: undefined })) : null,
       historyData.next_before ? link("Older checkpoints", runUrl(local, { ...query, before: historyData.next_before, entry: undefined })) : null)
     : pagination("History pagination",
       query.before ? link("Latest", runUrl(local, { ...query, before: undefined, entry: undefined })) : null,
-      historyData.rows.length >= 60 ? link("Older entries", runUrl(local, { ...query, before: oldest, entry: undefined })) : null);
+      oldest ? link("Older entries", runUrl(local, { ...query, before: oldest, entry: undefined })) : null);
   return view(head, matrix ? content : [content, pages], {
     aside: inspector(detail, query.entry ? runUrl(local, { ...query, entry: undefined }) : null), flush: true,
   });

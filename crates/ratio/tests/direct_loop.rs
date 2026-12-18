@@ -51,7 +51,10 @@ fn mock_transport(
             deferred.push((socket, status, response));
             if !defer {
                 for (mut socket, status, response) in deferred.drain(..) {
-                    if let Some(sse) = response["test_sse"].as_str() {
+                    if let Some(partial) = response["test_interrupted"].as_str() {
+                        let mime = response["test_mime"].as_str().unwrap();
+                        write!(socket, "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len() + 100).unwrap();
+                    } else if let Some(sse) = response["test_sse"].as_str() {
                         write!(socket, "HTTP/1.1 {status} Response\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n").unwrap();
                         for part in sse.as_bytes().chunks(23) {
                             socket.write_all(part).unwrap();
@@ -346,17 +349,20 @@ fn incomplete_stream_never_dispatches_a_tool() {
                 ]}),
                 None,
             )],
-            true,
+            false,
         ),
+        2 => (200, json!({"test_sse":"data: {\"choices\":["})),
+        3 => (200, json!({"choices":[]})),
+        4 => text("Fixture inspected."),
+        5 => decision("approved", "Verified."),
         _ => panic!("unexpected request"),
     });
     let run = cli(
         temp.path(),
         &endpoint,
-        &["--goal", "Test incomplete stream"],
+        &["--goal", "Test incomplete stream", "--max-requests", "6"],
     );
-    assert!(!run.status.success());
-    assert!(String::from_utf8_lossy(&run.stderr).contains("stream ended before completing"));
+    succeeded(&run);
     assert!(!temp.path().join("fixture.txt").exists());
     server.join().unwrap();
 }
@@ -1090,6 +1096,68 @@ fn invalid_mixed_verdict_batch_fails_closed_after_bounded_repair() {
 }
 
 #[test]
+fn interrupted_error_body_keeps_permanent_http_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let (endpoint, server) = mock(|index, _| {
+        assert_eq!(index, 0);
+        (
+            401,
+            json!({"test_mime":"application/json","test_interrupted":"{","test_terminal":true}),
+        )
+    });
+    let run = cli(
+        temp.path(),
+        &endpoint,
+        &["--goal", "Inspect fixture", "--max-requests", "2"],
+    );
+    assert_eq!(run.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("HTTP 401"));
+    server.join().unwrap();
+}
+
+#[test]
+fn interrupted_completion_bodies_retry_without_dispatching_partial_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut original = None;
+    let (endpoint, server) = mock(move |index, request| {
+        if (1..=3).contains(&index) {
+            assert_eq!(original.get_or_insert_with(|| request.clone()), &request);
+        }
+        match index {
+            0 => text("Inspect the fixture."),
+            1 => {
+                let mut call = tool(
+                    "partial",
+                    "create_file",
+                    json!({"path":"discarded.txt","content":"bad"}),
+                );
+                call["index"] = json!(0);
+                let event = stream_event(json!({"tool_calls":[call]}), None);
+                (
+                    200,
+                    json!({"test_mime":"text/event-stream","test_interrupted":format!("data: {event}\n\n")}),
+                )
+            }
+            2 => (
+                200,
+                json!({"test_mime":"application/json","test_interrupted":"{\"choices\":["}),
+            ),
+            3 => text("Fixture inspected."),
+            4 => decision("approved", "Verified."),
+            _ => panic!("unexpected request {index}"),
+        }
+    });
+    let run = cli(
+        temp.path(),
+        &endpoint,
+        &["--goal", "Inspect fixture", "--max-requests", "5"],
+    );
+    succeeded(&run);
+    assert!(!temp.path().join("discarded.txt").exists());
+    server.join().unwrap();
+}
+
+#[test]
 fn streamed_upstream_timeout_retries_without_dispatching_partial_tools() {
     let temp = tempfile::tempdir().unwrap();
     let (endpoint, server) = mock(|index, request| match index {
@@ -1106,17 +1174,19 @@ fn streamed_upstream_timeout_retries_without_dispatching_partial_tools() {
             true,
             false,
         ),
-        2 => {
+        2 => stream_response(&[json!({"error":{"type":"overloaded_error"}})], true, false),
+        3 => stream_response(&[json!({"error":{"code":"server_error"}})], true, false),
+        4 => {
             assert!(!request["messages"].to_string().contains("discarded"));
             text("Fixture inspected.")
         }
-        3 => decision("approved", "Verified."),
+        5 => decision("approved", "Verified."),
         _ => panic!("unexpected request {index}"),
     });
     let run = cli(
         temp.path(),
         &endpoint,
-        &["--goal", "Inspect fixture", "--max-requests", "4"],
+        &["--goal", "Inspect fixture", "--max-requests", "6"],
     );
     succeeded(&run);
     assert!(!temp.path().join("discarded.txt").exists());
@@ -1832,6 +1902,13 @@ fn responses_transport_streams_tool_calls_and_round_trips_reasoning_items() {
         };
         let reasoning =
             json!({"type":"reasoning","id":"rs_mock","summary":[],"encrypted_content":"opaque"});
+        if index == 1 {
+            return stream_response_at_eof(
+                &[json!({"type":"response.output_text.delta","delta":"incomplete"})],
+                false,
+            );
+        }
+        let index = index.saturating_sub(1);
         let items = match index {
             0 => vec![message("Create the fixture.")],
             1 => {
@@ -1884,7 +1961,14 @@ fn responses_transport_streams_tool_calls_and_round_trips_reasoning_items() {
     succeeded(&cli(
         root.path(),
         &endpoint,
-        &["--goal", "Responses fixture", "--provider-api", "responses"],
+        &[
+            "--goal",
+            "Responses fixture",
+            "--provider-api",
+            "responses",
+            "--max-requests",
+            "5",
+        ],
     ));
     server.join().unwrap();
     assert_eq!(
@@ -3180,6 +3264,7 @@ persona = "Own worker_3.txt."
         plan
     };
     let mut recovered = 0;
+    let mut invalid_assignments = 0;
     let (endpoint, server) = mock_deferred(move |_, request| {
         let messages = request["messages"].as_array().unwrap();
         let system = messages[0]["content"].as_str().unwrap();
@@ -3448,10 +3533,13 @@ persona = "Own worker_3.txt."
         } else if system.starts_with("Recover a multi-worker plan") {
             assert!(staged);
             assert_eq!(freeze_attempts, 4);
+            if recovered == 0 && invalid_assignments > 0 {
+                assert!(task.contains("Correct worker_1"));
+            }
             recovered += 1;
             let id = format!("worker_{recovered}");
             assert!(system.contains(&format!("Submit only {id}")));
-            let assignment = json!({
+            let mut assignment = json!({
                 "task": {
                     "id":id, "worker":id, "description":format!("Build artifact {recovered}"),
                     "depends_on": if recovered == 3 { vec!["worker_1","worker_2"] } else { Vec::new() },
@@ -3459,6 +3547,16 @@ persona = "Own worker_3.txt."
                 },
                 "paths":[{"path":format!("{id}.txt"),"directory":false}]
             });
+            if recovered == 1 {
+                assignment["task"] = Value::String(assignment["task"].to_string());
+                assignment["paths"] = Value::String(assignment["paths"].to_string());
+                if invalid_assignments < 3 {
+                    assignment["paths"] =
+                        json!(r#"[{"directory": false, false, "path":"worker_1.txt"}]"#);
+                    invalid_assignments += 1;
+                    recovered -= 1;
+                }
+            }
             (
                 calls(&[tool("recovered", "submit_worker_assignment", assignment)]),
                 false,

@@ -28,7 +28,7 @@ pub(super) const CHUNK: usize = 128 * 1024;
 const CLIENT_MESSAGE_LIMIT: usize = 400 * 1024;
 pub(super) const WARM: &[&str] = &[
     "history?collapse_tools=1",
-    "history?kind=ipc",
+    "history?collapse_ipc=1&kind=ipc",
     "history?kind=tool",
     "history?kind=mcp",
     "history?kind=job",
@@ -423,7 +423,8 @@ impl Projection {
                 _ => true,
             };
             let key = format!("{prefix}{spec}");
-            if view == "history" && head != 0 {
+            // The raw IPC index is capped by event count, before broadcasts are grouped.
+            if view == "history" && head != 0 && !query.contains_key("collapse_ipc") {
                 if self.index_at == Some(head)
                     && (needed || !index_was_current || !self.data.contains_key(&key))
                 {

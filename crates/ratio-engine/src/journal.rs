@@ -764,6 +764,85 @@ impl RunReader {
     }
 
     pub fn audit(&self, run: &str, filter: AuditFilter<'_>, limit: u32) -> Result<Vec<AuditEvent>> {
+        self.audit_rows(run, filter, limit, false)
+    }
+
+    /// Page by the original send. A delivery may arrive much later, even
+    /// above the current page's cursor, so apply filters only to queued rows.
+    pub fn ipc_dispatches(
+        &self,
+        run: &str,
+        mut filter: AuditFilter<'_>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        filter.kind = Some("ipc");
+        filter.after = None;
+        let mut rows = self.audit_rows(run, filter, 61, true)?;
+        let more = rows.len() > 60;
+        rows.truncate(60);
+        let Some(oldest) = rows.last().map(|event| event.sequence) else {
+            return Ok(json!({"rows":[],"next_before":null}));
+        };
+
+        // One indexed range scan for the whole page, without transferring
+        // repeated message bodies or querying once for each recipient.
+        let mut positions = std::collections::HashMap::new();
+        for (index, event) in rows.iter_mut().enumerate() {
+            positions.insert(
+                (
+                    event.phase.clone(),
+                    event.cycle,
+                    event.actor.clone(),
+                    event.data["sequence"].as_u64(),
+                    event.data["attempt"].as_u64(),
+                    event.data["worker_request"].as_i64(),
+                ),
+                index,
+            );
+            event.data["deliveries"] = json!([]);
+        }
+        let mut statement = self.0.prepare_cached(
+            "SELECT phase,cycle,actor,json_extract(data,'$.sequence'),json_extract(data,'$.attempt'),
+                    json_extract(data,'$.worker_request'),key,timestamp_ms,json_extract(data,'$.delivery'),
+                    json_extract(data,'$.to')
+             FROM audit_events WHERE run_id=?1 AND kind='ipc' AND sequence>?2
+               AND json_extract(data,'$.delivery') IN ('delivered','dropped')
+             ORDER BY sequence"
+        )?;
+        let mut updates = statement.query(params![run, oldest])?;
+        while let Some(row) = updates.next()? {
+            let identity = (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            );
+            let Some(&index) = positions.get(&identity) else {
+                continue;
+            };
+            let recipients: Vec<String> = decode_column(row, 9)?;
+            let deliveries = rows[index].data["deliveries"]
+                .as_array_mut()
+                .expect("delivery list");
+            for recipient in recipients {
+                deliveries.push(
+                    json!({"key":row.get::<_,String>(6)?, "timestamp_ms":row.get::<_,u64>(7)?,
+                    "state":row.get::<_,String>(8)?, "recipient":recipient}),
+                );
+            }
+        }
+        Ok(json!({"rows":rows,"next_before":more.then_some(oldest)}))
+    }
+
+    fn audit_rows(
+        &self,
+        run: &str,
+        filter: AuditFilter<'_>,
+        limit: u32,
+        dispatches: bool,
+    ) -> Result<Vec<AuditEvent>> {
         if !self.has_audit()? {
             return Ok(Vec::new());
         }
@@ -774,6 +853,9 @@ impl RunReader {
             "DESC"
         };
         let fixed_kind = match filter.kind {
+            Some("ipc") if dispatches => {
+                "AND kind='ipc' AND json_extract(data,'$.delivery')='queued'"
+            }
             Some("job" | "mcp") => "AND kind='tool'",
             Some("timeline") | None => "",
             Some(_) => "AND kind=?5",
@@ -1269,6 +1351,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preview[0].data["state"], "completed");
+    }
+
+    #[test]
+    fn communication_pages_count_dispatches_and_keep_late_broadcast_receipts() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.sqlite3");
+        let mut writer = Journal::open(&path).unwrap();
+        let reader = RunReader::open(&path).unwrap();
+        let message = |number: usize, state: &str, recipients: Vec<String>| Observation {
+            key: format!("{number}-{state}-{}", recipients[0]),
+            actor: "stakeholder_1".into(),
+            kind: "ipc",
+            data: json!({"sequence":number % 10, "attempt":number / 10,
+                "to":recipients, "delivery":state, "body":"same text"}),
+        };
+        let recipients: Vec<_> = (1..=40).map(|i| format!("worker_{i}")).collect();
+        let mut audit = Vec::new();
+        for n in 0..61 {
+            audit.push(message(n, "queued", recipients.clone()));
+            for id in &recipients[..39] {
+                audit.push(message(n, "delivered", vec![id.clone()]));
+            }
+        }
+        writer
+            .commit_checkpoint(
+                "run",
+                "Work",
+                1,
+                b"{}",
+                CheckpointDetails {
+                    audit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let page = |before| {
+            reader
+                .ipc_dispatches(
+                    "run",
+                    AuditFilter {
+                        before,
+                        to: Some("worker_40"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let first = page(None);
+        let rows = first["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 60);
+        assert_eq!(rows[0]["key"], "60-queued-worker_1");
+        assert_eq!(rows[59]["key"], "1-queued-worker_1");
+        assert_eq!(first["next_before"], rows[59]["sequence"]);
+        assert!(
+            rows.iter()
+                .all(|e| e["data"]["deliveries"].as_array().unwrap().len() == 39)
+        );
+
+        // Newer than the cursor, but belongs to the oldest dispatch.
+        writer
+            .commit_checkpoint(
+                "run",
+                "Work",
+                1,
+                b"{}",
+                CheckpointDetails {
+                    audit: vec![message(0, "dropped", vec!["worker_40".into()])],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let older = page(first["next_before"].as_u64());
+        assert_eq!(older["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(older["rows"][0]["key"], "0-queued-worker_1");
+        assert_eq!(
+            older["rows"][0]["data"]["deliveries"][39]["state"],
+            "dropped"
+        );
+        assert_eq!(older["next_before"], json!(null));
+        assert_eq!(page(None), first);
+        let exact = page(rows[0]["sequence"].as_u64());
+        assert_eq!(exact["rows"].as_array().unwrap().len(), 60);
+        assert_eq!(exact["next_before"], json!(null));
     }
 
     #[test]

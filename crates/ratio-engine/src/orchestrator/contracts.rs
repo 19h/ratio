@@ -1,13 +1,37 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::*;
 
 #[derive(Deserialize)]
 struct Assignment {
+    #[serde(deserialize_with = "assignment_field")]
     task: ratio_protocol::Task,
+    #[serde(deserialize_with = "assignment_field")]
     paths: Vec<WritePath>,
+}
+
+// Some providers stringify nested tool arguments. Parse at most one extra
+// layer, preserving duplicate-field checks and the original call.
+fn unpack_json(raw: &RawValue) -> serde_json::Result<Cow<'_, str>> {
+    if raw.get().starts_with('"') {
+        Ok(Cow::Owned(serde_json::from_str(raw.get())?))
+    } else {
+        Ok(Cow::Borrowed(raw.get()))
+    }
+}
+
+fn assignment_field<'de, D, T>(decoder: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = <&RawValue>::deserialize(decoder)?;
+    unpack_json(raw)
+        .and_then(|json| serde_json::from_str(&json))
+        .map_err(serde::de::Error::custom)
 }
 
 pub(super) struct PlanInput {
@@ -19,7 +43,6 @@ pub(super) struct PlanInput {
 // Keep this compatibility layer local to submit_plan. Decode at most one
 // extra JSON layer, and leave the original tool call intact for the audit log.
 pub(super) fn decode_plan(arguments: &str) -> Result<PlanInput> {
-    use serde_json::value::RawValue;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct WirePlan<'a> {
@@ -31,11 +54,7 @@ pub(super) fn decode_plan(arguments: &str) -> Result<PlanInput> {
     }
 
     fn unpack<'a>(raw: &'a RawValue, prefix: char, hint: &str) -> Result<Cow<'a, str>> {
-        let json = if raw.get().starts_with('"') {
-            Cow::Owned(serde_json::from_str::<String>(raw.get())?)
-        } else {
-            Cow::Borrowed(raw.get())
-        };
+        let json = unpack_json(raw)?;
         ensure!(json.trim_start().starts_with(prefix), "{hint}");
         Ok(json)
     }
@@ -145,7 +164,7 @@ impl Orchestrator<'_> {
                 clip(error, 512)
             ));
             let mut correction = Message::user("Submit this assignment.");
-            let mut repairs = 0;
+            let mut repairs = 0u32;
             loop {
                 self.api.wait_for_generation().await?;
                 let messages = [&system, &task, &correction];
@@ -168,12 +187,13 @@ impl Orchestrator<'_> {
                     Err(ApiError::Cancelled) => continue,
                     result => result?,
                 };
+                ensure!(
+                    completed.finish_reason.as_deref() != Some("content_filter"),
+                    "provider filtered assignment for {id}"
+                );
                 let parsed = (|| -> Result<_> {
                     ensure!(
-                        !matches!(
-                            completed.finish_reason.as_deref(),
-                            Some("length" | "content_filter")
-                        ),
+                        !matches!(completed.finish_reason.as_deref(), Some("length")),
                         "return a complete concise assignment"
                     );
                     let Message::Assistant { tool_calls, .. } = completed.message else {
@@ -218,9 +238,14 @@ impl Orchestrator<'_> {
                         assignments[index] = slot.task;
                         break;
                     }
-                    Err(error) if repairs < 2 => {
-                        repairs += 1;
-                        correction = Message::user(format!("Correct {id}: {error:#}"))
+                    Err(error) if !error.is::<std::io::Error>() => {
+                        let reason = self.api.redact(&format!("{error:#}"));
+                        correction = Message::user(format!(
+                            "Correct {id}: {}. Submit task as an object and paths as an array, without stringifying either field.",
+                            clip(&reason, 512)
+                        ));
+                        self.api.wait_for_assignment_retry(&id, repairs).await?;
+                        repairs = repairs.saturating_add(1);
                     }
                     Err(error) => {
                         return Err(error).with_context(|| format!("recover assignment for {id}"));

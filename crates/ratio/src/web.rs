@@ -723,26 +723,26 @@ fn select(reader: &RunReader, run: &str, view: &str, query: &Query) -> Result<Va
             if param("legacy") == Some("1") || reader.audit_head(run)? == 0 {
                 return legacy::history(reader, run, query);
             }
-            let rows = reader.audit(
-                run,
-                AuditFilter {
-                    before: param("before").and_then(|value| value.parse().ok()),
-                    after: param("after").and_then(|value| value.parse().ok()),
-                    actor: param("actor"),
-                    kind: param("kind")
-                        .or_else(|| (param("collapse_tools") == Some("1")).then_some("timeline")),
-                    cycle: param("cycle").and_then(|value| value.parse().ok()),
-                    phase: param("phase"),
-                    query: param("q"),
-                    from: param("from"),
-                    to: param("to"),
-                    worker_request: param("worker_request").and_then(|value| value.parse().ok()),
-                    path: query
-                        .get("path")
-                        .map(|path| if path == "*" { "" } else { path.as_str() }),
-                },
-                60,
-            )?;
+            let filter = AuditFilter {
+                before: param("before").and_then(|value| value.parse().ok()),
+                after: param("after").and_then(|value| value.parse().ok()),
+                actor: param("actor"),
+                kind: param("kind")
+                    .or_else(|| (param("collapse_tools") == Some("1")).then_some("timeline")),
+                cycle: param("cycle").and_then(|value| value.parse().ok()),
+                phase: param("phase"),
+                query: param("q"),
+                from: param("from"),
+                to: param("to"),
+                worker_request: param("worker_request").and_then(|value| value.parse().ok()),
+                path: query
+                    .get("path")
+                    .map(|path| if path == "*" { "" } else { path.as_str() }),
+            };
+            if filter.kind == Some("ipc") && param("collapse_ipc") == Some("1") {
+                return Ok(reader.ipc_dispatches(run, filter)?);
+            }
+            let rows = reader.audit(run, filter, 60)?;
             Ok(json!({"rows":rows}))
         }
         "checkpoints" => {

@@ -680,7 +680,9 @@ Each follow-up submitted through **Continue run** gets fresh caps for provider a
 
 After a run stops at its token, provider-attempt, or active-runtime limit, update the cap and use **Resume saved** or `--resume --run-id RUN_ID`. Ratio restores the checkpoint before the stop and keeps the same run ID, history, and accumulated usage.
 
-Runs retry transient provider errors, including HTTP 429, indefinitely by default. Ratio also retries empty or whitespace-only assistant replies with no tool calls, preserving the original request. Truncated and content-filtered replies keep their separate handling. Ratio backs off between attempts and honors longer provider `Retry-After` delays. Each retry counts toward the configured provider-attempt limit, and the active-runtime limit includes the wait.
+Runs retry transient provider errors, including HTTP 429 and interrupted response body reads, indefinitely by default. Ratio discards partial responses and retries the same request without executing partial tool calls. This includes streams that end before completion, JSON cut off at EOF, and streamed server, overload, service-unavailable or rate-limit errors. Ratio also retries empty choices and empty or whitespace-only assistant replies with no tool calls. Explicit output-length and content-filter signals keep their separate handling. Ratio backs off between attempts and honors longer provider `Retry-After` delays. Each retry counts toward the configured provider-attempt limit, and the active-runtime limit includes the wait.
+
+During per-worker plan recovery, Ratio accepts one extra JSON encoding layer around `task` or `paths`. When an assignment fails validation, Ratio sends the latest error back to the model and retries that worker with backoff until validation succeeds or a run limit or user control intervenes. Accepted assignments stay in place.
 
 ### Metrics and evaluation
 
